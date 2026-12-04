@@ -552,15 +552,18 @@ function tryReadLinkedNumber(node, inputName) {
 }
 
 // =========================================================================
-// Collapsible I/O Slots Controller (Nodes 2.0 Vue clean DOM collapse)
+// Collapsible I/O Slots Controller (100% parity with jvXnodes core_ui.js)
 // =========================================================================
 
 function isLiveGraphNode(node) {
-    if (!node || !node.graph) return false;
-    if (typeof node.graph.getNodeById === "function" && node.id != null) {
+    if (!node || !node.graph || node.id == null || node.id === -1) return false;
+    if (typeof node.graph.getNodeById === "function") {
         return node.graph.getNodeById(node.id) === node;
     }
-    return Array.isArray(node.graph._nodes) ? node.graph._nodes.includes(node) : true;
+    if (Array.isArray(node.graph._nodes)) {
+        return node.graph._nodes.includes(node);
+    }
+    return true;
 }
 
 function sanitizeNullMetadataProps(props) {
@@ -575,6 +578,7 @@ function sanitizeNullMetadataProps(props) {
 const _ioRegistry = new Map();
 let _sharedIoObserver = null;
 let _sharedIoTimer = null;
+let _copyGuardInstalled = false;
 
 function isVueNodesMode() {
     if (typeof window !== "undefined" && window.LiteGraph && window.LiteGraph.vueNodesMode) return true;
@@ -583,14 +587,25 @@ function isVueNodesMode() {
 }
 
 function _findNodeCard(node, rootEl) {
+    if (!isLiveGraphNode(node)) return null;
+    if (rootEl && !rootEl.isConnected) return null;
+
     if (rootEl && typeof rootEl.closest === "function") {
-        const viaRoot = rootEl.closest("[data-node-id], .lg-node, .comfy-node");
-        if (viaRoot) return viaRoot;
+        const viaLgNode = rootEl.closest(".lg-node, .comfy-node");
+        if (viaLgNode) return viaLgNode;
     }
     if (node?.id != null && typeof document !== "undefined") {
-        return document.querySelector(
-            `[data-node-id="${node.id}"], .lg-node[data-id="${node.id}"], .comfy-node[data-node-id="${node.id}"]`
+        const matches = document.querySelectorAll(
+            `.lg-node[data-node-id="${node.id}"], .lg-node[data-id="${node.id}"], .comfy-node[data-node-id="${node.id}"], [data-node-id="${node.id}"]`
         );
+        for (const el of matches) {
+            if (el.querySelector?.('[data-slot-key], [data-slot-name], .lg-slot, .comfy-slot, [class*="slot"]')) {
+                return el;
+            }
+        }
+        if (matches.length > 0) {
+            return matches[0];
+        }
     }
     return null;
 }
@@ -668,9 +683,8 @@ function _isForbiddenCollapseContainer(el, rootEl, card) {
 }
 
 function _applyDomCollapse(node, rootEl, collapsed) {
-    if (typeof document === "undefined" || !node || !isVueNodesMode()) return;
-    if (!isLiveGraphNode(node)) return;
-    if (rootEl && !rootEl.isConnected) return;
+    if (typeof document === "undefined" || !isLiveGraphNode(node) || !isVueNodesMode()) return;
+
     const card = _findNodeCard(node, rootEl);
     if (!card) return;
 
@@ -688,10 +702,10 @@ function _applyDomCollapse(node, rootEl, collapsed) {
     }
 
     const candidates = new Set();
-    const bySel = card.querySelectorAll(
+    const explicitSlots = card.querySelectorAll(
         '[data-slot-key], [data-slot-name], .lg-slot, .comfy-slot, .slot-row, [class*="node-slot"], [class*="lg-slot"]'
     );
-    for (const el of bySel) {
+    for (const el of explicitSlots) {
         if (_isForbiddenCollapseContainer(el, rootEl, card)) continue;
         candidates.add(el);
     }
@@ -727,18 +741,55 @@ function _applyDomCollapse(node, rootEl, collapsed) {
     for (const c of containers) _collapseSlotEl(c);
 }
 
-function _scheduleSharedIoSync(delayMs = 60) {
+function _recoverAllTrackedDomWidgets() {
+    for (const [n, cfg] of [..._ioRegistry.entries()]) {
+        if (!isLiveGraphNode(n)) {
+            _ioRegistry.delete(n);
+            continue;
+        }
+        cfg.ensureDomVisible();
+        const isCollapsedNow = cfg.readAuthoritativeCollapsed();
+        if (isVueNodesMode()) {
+            cfg.clearCanvasSlotPositionsOnly();
+            n.widgets_start_y = undefined;
+            _applyDomCollapse(n, cfg.getRoot(), isCollapsedNow);
+        }
+        cfg.updateButton();
+        n.setDirtyCanvas?.(true, true);
+    }
+    app.graph?.setDirtyCanvas?.(true, true);
+}
+
+function _ensureCopyGuard() {
+    if (_copyGuardInstalled || typeof document === "undefined") return;
+    _copyGuardInstalled = true;
+
+    const scheduleRecovery = () => {
+        if (_ioRegistry.size === 0) return;
+        queueMicrotask(_recoverAllTrackedDomWidgets);
+        requestAnimationFrame(_recoverAllTrackedDomWidgets);
+        setTimeout(_recoverAllTrackedDomWidgets, 45);
+    };
+
+    document.addEventListener("copy", scheduleRecovery, true);
+    document.addEventListener(
+        "keydown",
+        (e) => {
+            if ((e.ctrlKey || e.metaKey) && !e.altKey && String(e.key || "").toLowerCase() === "c") {
+                scheduleRecovery();
+            }
+        },
+        true
+    );
+}
+
+function _scheduleSharedIoSync(delayMs = 50) {
     if (_ioRegistry.size === 0) return;
     if (_sharedIoTimer) clearTimeout(_sharedIoTimer);
     _sharedIoTimer = setTimeout(() => {
         _sharedIoTimer = null;
-        for (const [n, cfg] of [..._ioRegistry.entries()]) {
-            if (!n || !isLiveGraphNode(n)) {
-                _ioRegistry.delete(n);
-                continue;
-            }
-            if (cfg.getCollapsed()) _applyDomCollapse(n, cfg.getRoot(), true);
-        }
+        if (!isVueNodesMode()) return;
+        _recoverAllTrackedDomWidgets();
     }, delayMs);
 }
 
@@ -748,19 +799,11 @@ function _ensureSharedIoObserver() {
     if (!target) return;
     _sharedIoObserver = new MutationObserver((mutations) => {
         if (_ioRegistry.size === 0 || !isVueNodesMode()) return;
-        let anyCollapsed = false;
-        for (const cfg of _ioRegistry.values()) {
-            if (cfg.getCollapsed()) {
-                anyCollapsed = true;
-                break;
-            }
-        }
-        if (!anyCollapsed) return;
         for (const m of mutations) {
             if (!m.addedNodes || m.addedNodes.length === 0) continue;
             for (const added of m.addedNodes) {
                 if (added && added.nodeType === 1) {
-                    _scheduleSharedIoSync(80);
+                    _scheduleSharedIoSync(50);
                     return;
                 }
             }
@@ -774,6 +817,41 @@ function isSizePair(val) {
 }
 
 function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setCollapsed, onAfterChange }) {
+    const readAuthoritativeCollapsed = () => {
+        if (typeof node?.__h3ccSlotsCollapsed === "boolean") {
+            return node.__h3ccSlotsCollapsed;
+        }
+        const fromProp = Boolean(getCollapsed?.());
+        if (node) {
+            node.__h3ccSlotsCollapsed = fromProp;
+        }
+        return fromProp;
+    };
+
+    const writeAuthoritativeCollapsed = (val) => {
+        const next = Boolean(val);
+        if (node) {
+            node.__h3ccSlotsCollapsed = next;
+        }
+        if (typeof setCollapsed === "function") {
+            setCollapsed(next);
+        }
+        return next;
+    };
+
+    let followupRafId = null;
+    let followupTimerId = null;
+    const cancelFollowups = () => {
+        if (followupRafId !== null) {
+            cancelAnimationFrame(followupRafId);
+            followupRafId = null;
+        }
+        if (followupTimerId !== null) {
+            clearTimeout(followupTimerId);
+            followupTimerId = null;
+        }
+    };
+
     const getOrigSlotLabel = (slot) => {
         if (!slot) return "";
         if (typeof slot.__h3ccOrigLabel === "string" && slot.__h3ccOrigLabel.trim() !== "") {
@@ -785,6 +863,16 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
                 : String(slot.name || "");
         slot.__h3ccOrigLabel = candidate;
         return candidate;
+    };
+
+    const ensureDomVisible = () => {
+        if (!isLiveGraphNode(node)) return;
+        const rootEl = typeof getRoot === "function" ? getRoot() : null;
+        if (rootEl && rootEl.style) {
+            if (rootEl.style.display === "none") rootEl.style.display = "flex";
+            if (rootEl.style.visibility === "hidden") rootEl.style.visibility = "visible";
+            if (rootEl.style.opacity === "0") rootEl.style.opacity = "1";
+        }
     };
 
     const syncCanvasPositions = () => {
@@ -845,8 +933,16 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
         }
     };
 
-    const applyCanvasMode = (collapsed) => {
+    const clearCanvasOverrides = () => {
         if (!node) return;
+        clearCanvasSlotPositionsOnly();
+        if (node.widgets_start_y !== undefined) {
+            node.widgets_start_y = undefined;
+        }
+    };
+
+    const applyCanvasMode = (collapsed) => {
+        if (!isLiveGraphNode(node)) return;
         if (isVueNodesMode()) {
             clearCanvasSlotPositionsOnly();
             node.widgets_start_y = undefined;
@@ -855,8 +951,7 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
         if (collapsed) {
             syncCanvasPositions();
         } else {
-            clearCanvasSlotPositionsOnly();
-            node.widgets_start_y = undefined;
+            clearCanvasOverrides();
         }
     };
 
@@ -875,7 +970,7 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
     const updateButton = () => {
         if (!buttonEl) return;
         buttonEl.style.display = "inline-flex";
-        const collapsed = Boolean(getCollapsed());
+        const collapsed = readAuthoritativeCollapsed();
         const { inCount, outCount } = countConnections();
         const arrow = collapsed ? "▸" : "▾";
         const badge = inCount > 0 || outCount > 0 ? ` (${inCount}→${outCount})` : "";
@@ -883,17 +978,51 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
         buttonEl.classList.toggle("collapsed", collapsed);
     };
 
-    const applyCollapse = (scheduleFollowup = true) => {
+    const registryEntry = {
+        getRoot,
+        getCollapsed: readAuthoritativeCollapsed,
+        readAuthoritativeCollapsed,
+        updateButton,
+        clearCanvasSlotPositionsOnly,
+        ensureDomVisible,
+    };
+
+    const registerIfLive = () => {
+        if (isLiveGraphNode(node)) {
+            _ioRegistry.set(node, registryEntry);
+            return true;
+        }
+        return false;
+    };
+
+    const renderCurrentState = (scheduleFollowup = true) => {
+        cancelFollowups();
         updateButton();
-        const collapsed = Boolean(getCollapsed());
+
+        if (!registerIfLive()) {
+            if (scheduleFollowup) {
+                followupRafId = requestAnimationFrame(() => {
+                    followupRafId = null;
+                    if (!registerIfLive()) return;
+                    renderCurrentState(false);
+                });
+            }
+            return;
+        }
+
+        const collapsed = readAuthoritativeCollapsed();
+        ensureDomVisible();
         applyCanvasMode(collapsed);
         if (isVueNodesMode()) _applyDomCollapse(node, getRoot(), collapsed);
         node.setDirtyCanvas?.(true, true);
         app.graph?.setDirtyCanvas?.(true, true);
+
         if (scheduleFollowup) {
-            requestAnimationFrame(() => {
-                updateButton();
-                const cur = Boolean(getCollapsed());
+            followupRafId = requestAnimationFrame(() => {
+                followupRafId = null;
+                if (!isLiveGraphNode(node)) return;
+                const cur = readAuthoritativeCollapsed();
+                ensureDomVisible();
                 if (isVueNodesMode()) {
                     clearCanvasSlotPositionsOnly();
                     node.widgets_start_y = undefined;
@@ -901,11 +1030,14 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
                 } else if (cur) {
                     syncCanvasPositions();
                 }
+                updateButton();
                 app.graph?.setDirtyCanvas?.(true, true);
             });
-            setTimeout(() => {
-                updateButton();
-                const cur = Boolean(getCollapsed());
+            followupTimerId = setTimeout(() => {
+                followupTimerId = null;
+                if (!isLiveGraphNode(node)) return;
+                const cur = readAuthoritativeCollapsed();
+                ensureDomVisible();
                 if (isVueNodesMode()) {
                     clearCanvasSlotPositionsOnly();
                     node.widgets_start_y = undefined;
@@ -913,44 +1045,50 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
                 } else if (cur) {
                     syncCanvasPositions();
                 }
+                updateButton();
                 app.graph?.setDirtyCanvas?.(true, true);
-            }, 80);
+            }, 60);
         }
     };
 
+    const applyCollapse = (scheduleFollowup = true) => {
+        const fromCaller = Boolean(getCollapsed?.());
+        writeAuthoritativeCollapsed(fromCaller);
+        renderCurrentState(scheduleFollowup);
+    };
+
     if (buttonEl) {
-        let lastToggleTs = 0;
-        const triggerToggle = (e) => {
-            const now = performance.now();
-            if (now - lastToggleTs < 120) return;
-            lastToggleTs = now;
-            e.stopPropagation();
-            e.preventDefault();
-            const next = !Boolean(getCollapsed());
-            setCollapsed(next);
-            applyCollapse(true);
-            onAfterChange?.(next);
-        };
-        buttonEl.addEventListener("pointerdown", (e) => {
-            if (e.button !== 0) return;
-            triggerToggle(e);
-        });
+        buttonEl.addEventListener("pointerdown", (e) => e.stopPropagation());
         buttonEl.addEventListener("mousedown", (e) => e.stopPropagation());
         buttonEl.addEventListener("click", (e) => {
             e.stopPropagation();
             e.preventDefault();
-            if (e.detail === 0) triggerToggle(e);
+            const next = !readAuthoritativeCollapsed();
+            writeAuthoritativeCollapsed(next);
+            renderCurrentState(true);
+            onAfterChange?.(next);
         });
     }
 
+    registerIfLive();
+    _ensureSharedIoObserver();
+    _ensureCopyGuard();
+
+    const prevOnAdded = node.onAdded;
+    node.onAdded = function () {
+        const res = prevOnAdded ? prevOnAdded.apply(this, arguments) : undefined;
+        registerIfLive();
+        renderCurrentState(true);
+        return res;
+    };
+
     const prevOnDrawBackground = node.onDrawBackground;
     node.onDrawBackground = function () {
-        if (!isVueNodesMode()) {
-            if (Boolean(getCollapsed())) {
+        if (!isVueNodesMode() && isLiveGraphNode(this)) {
+            if (readAuthoritativeCollapsed()) {
                 syncCanvasPositions();
             } else if (this.widgets_start_y !== undefined) {
-                clearCanvasSlotPositionsOnly();
-                this.widgets_start_y = undefined;
+                clearCanvasOverrides();
             }
         }
         return prevOnDrawBackground ? prevOnDrawBackground.apply(this, arguments) : undefined;
@@ -958,26 +1096,32 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
 
     const prevGetConnectionPos = node.getConnectionPos;
     node.getConnectionPos = function (isInput, slotNumber, out) {
-        if (!isVueNodesMode() && Boolean(getCollapsed())) {
+        if (!isVueNodesMode() && isLiveGraphNode(this) && readAuthoritativeCollapsed()) {
             syncCanvasPositions();
         }
         return prevGetConnectionPos ? prevGetConnectionPos.apply(this, arguments) : out;
     };
 
-    if (isLiveGraphNode(node)) {
-        _ioRegistry.set(node, { getRoot, getCollapsed: () => Boolean(getCollapsed()) });
-    }
-    _ensureSharedIoObserver();
-
     return {
         applyCollapse,
         updateButton,
+        ensureDomSync: () => {
+            if (!registerIfLive()) return;
+            if (isVueNodesMode() && readAuthoritativeCollapsed()) {
+                _applyDomCollapse(node, getRoot(), true);
+            }
+        },
         refreshCanvasIfCollapsed: () => {
-            if (!isVueNodesMode() && Boolean(getCollapsed())) {
+            if (!isLiveGraphNode(node)) return;
+            ensureDomVisible();
+            if (!isVueNodesMode() && readAuthoritativeCollapsed()) {
                 syncCanvasPositions();
             }
         },
-        cleanup: () => _ioRegistry.delete(node),
+        cleanup: () => {
+            cancelFollowups();
+            _ioRegistry.delete(node);
+        },
     };
 }
 
@@ -1115,47 +1259,59 @@ function parseState(raw, fallbackProp) {
         samplerCompact: false,
         size: null,
     };
-    for (const c of [raw, fallbackProp]) {
-        if (!c) continue;
+    const toObj = (c) => {
+        if (!c) return null;
         try {
-            const obj = typeof c === "string" ? JSON.parse(c) : c;
-            if (obj && typeof obj === "object") {
-                base.global = typeof obj.global === "string" ? obj.global : "";
-                if (Array.isArray(obj.windows)) {
-                    base.windows = obj.windows.map((x) => (typeof x === "string" ? x : ""));
-                }
-                if (typeof obj.globalPromptH === "number") {
-                    base.globalPromptH = Math.round(clampNum(obj.globalPromptH, MIN_CARD_TA_H, MAX_CARD_TA_H, DEFAULT_CARD_TA_H));
-                }
-                if (Array.isArray(obj.windowHeights)) {
-                    base.windowHeights = obj.windowHeights.map((h) =>
-                        Math.round(clampNum(h, MIN_CARD_TA_H, MAX_CARD_TA_H, DEFAULT_CARD_TA_H))
-                    );
-                }
-                base.slotsCollapsed = Boolean(obj.slotsCollapsed);
-                if (typeof obj.timelineH === "number") {
-                    base.timelineH = clampNum(obj.timelineH, MIN_TL_H, MAX_TL_H, DEFAULT_TL_H);
-                }
-                if (obj.resolved && typeof obj.resolved === "object") {
-                    const r = obj.resolved;
-                    base.resolved = {
-                        duration: typeof r.duration === "number" && Number.isFinite(r.duration) ? r.duration : null,
-                        width: typeof r.width === "number" && Number.isFinite(r.width) ? r.width : null,
-                        height: typeof r.height === "number" && Number.isFinite(r.height) ? r.height : null,
-                        ctxLen: typeof r.ctxLen === "number" && Number.isFinite(r.ctxLen) ? r.ctxLen : null,
-                        overlap: typeof r.overlap === "number" && Number.isFinite(r.overlap) ? r.overlap : null,
-                    };
-                }
-                if (obj.seedMode === "fixed" || obj.seedMode === "randomize") {
-                    base.seedMode = obj.seedMode;
-                }
-                base.samplerCompact = Boolean(obj.samplerCompact);
-                if (Array.isArray(obj.size) && obj.size.length === 2) {
-                    base.size = [Number(obj.size[0]) || DEFAULT_W, Number(obj.size[1]) || DEFAULT_H];
-                }
-                return base;
-            }
-        } catch (_) {}
+            const o = typeof c === "string" ? JSON.parse(c) : c;
+            return o && typeof o === "object" && !Array.isArray(o) ? o : null;
+        } catch (_) {
+            return null;
+        }
+    };
+    const propObj = toObj(fallbackProp);
+    const rawObj = toObj(raw);
+    const merged = {
+        ...(propObj || {}),
+        ...(rawObj || {}),
+    };
+    if (typeof merged.global === "string") {
+        base.global = merged.global;
+    }
+    if (Array.isArray(merged.windows)) {
+        base.windows = merged.windows.map((x) => (typeof x === "string" ? x : ""));
+    }
+    if (typeof merged.globalPromptH === "number") {
+        base.globalPromptH = Math.round(clampNum(merged.globalPromptH, MIN_CARD_TA_H, MAX_CARD_TA_H, DEFAULT_CARD_TA_H));
+    }
+    if (Array.isArray(merged.windowHeights)) {
+        base.windowHeights = merged.windowHeights.map((h) =>
+            Math.round(clampNum(h, MIN_CARD_TA_H, MAX_CARD_TA_H, DEFAULT_CARD_TA_H))
+        );
+    }
+    if (typeof merged.slotsCollapsed === "boolean") {
+        base.slotsCollapsed = merged.slotsCollapsed;
+    }
+    if (typeof merged.timelineH === "number") {
+        base.timelineH = clampNum(merged.timelineH, MIN_TL_H, MAX_TL_H, DEFAULT_TL_H);
+    }
+    if (merged.resolved && typeof merged.resolved === "object") {
+        const r = merged.resolved;
+        base.resolved = {
+            duration: typeof r.duration === "number" && Number.isFinite(r.duration) ? r.duration : null,
+            width: typeof r.width === "number" && Number.isFinite(r.width) ? r.width : null,
+            height: typeof r.height === "number" && Number.isFinite(r.height) ? r.height : null,
+            ctxLen: typeof r.ctxLen === "number" && Number.isFinite(r.ctxLen) ? r.ctxLen : null,
+            overlap: typeof r.overlap === "number" && Number.isFinite(r.overlap) ? r.overlap : null,
+        };
+    }
+    if (merged.seedMode === "fixed" || merged.seedMode === "randomize") {
+        base.seedMode = merged.seedMode;
+    }
+    if (typeof merged.samplerCompact === "boolean") {
+        base.samplerCompact = merged.samplerCompact;
+    }
+    if (Array.isArray(merged.size) && merged.size.length === 2) {
+        base.size = [Number(merged.size[0]) || DEFAULT_W, Number(merged.size[1]) || DEFAULT_H];
     }
     return base;
 }
@@ -2030,9 +2186,13 @@ function setupContextConditioningUI(node) {
             samplerCompact: Boolean(state.samplerCompact),
             size: state.size,
         });
-        if (wState) wState.value = serialized;
+        const curWState = getWidget(node, "prompts_state") || wState;
+        if (curWState) curWState.value = serialized;
+        if (wState && wState !== curWState) wState.value = serialized;
         node.properties[PROP_KEY] = serialized;
+        node.__h3ccSlotsCollapsed = Boolean(state.slotsCollapsed);
     };
+    node._h3ccSaveState = saveState;
 
     const commitWidget = (w, val) => {
         if (!w) return;
@@ -3404,7 +3564,9 @@ function setupContextConditioningUI(node) {
         sanitizeWidgets();
         hideAllNativeWidgets();
         syncDynamicInputs(node);
-        state = parseState(wState?.value, node.properties?.[PROP_KEY]);
+        const curWState = getWidget(node, "prompts_state") || wState;
+        state = parseState(curWState?.value, node.properties?.[PROP_KEY]);
+        node.__h3ccSlotsCollapsed = Boolean(state.slotsCollapsed);
         globalTextarea.value = state.global;
         if (root && !root.isConnected && domWidget) {
             domWidget.element = root;
@@ -3416,6 +3578,10 @@ function setupContextConditioningUI(node) {
         if (Array.isArray(state.size)) {
             node.setSize([Math.max(MIN_W, state.size[0]), Math.max(440, state.size[1])]);
         }
+        setTimeout(() => {
+            if (!isLiveGraphNode(node)) return;
+            ioCtrl.applyCollapse(false);
+        }, 160);
         scheduleVueDomFit();
         setTimeout(scheduleVueDomFit, 90);
     };
@@ -3639,7 +3805,10 @@ function setupContextConditioningUI(node) {
         syncLinkedInputsAndControls();
         rebuildWindows(false);
         ioCtrl.updateButton();
-        if (isVueNodesMode()) scheduleVueDomFit();
+        if (isVueNodesMode()) {
+            ioCtrl.ensureDomSync();
+            scheduleVueDomFit();
+        }
     }, 200);
 
     const prevOnRemoved = node.onRemoved;
@@ -3683,6 +3852,45 @@ app.registerExtension({
         if (!TARGET_NODES.has(nodeData.name)) return;
 
         const origCreated = nodeType.prototype.onNodeCreated;
+        const origConfigure = nodeType.prototype.onConfigure;
+
+        nodeType.prototype.onConfigure = function (info) {
+            if (info && typeof info === "object") {
+                sanitizeNullMetadataProps(info.properties);
+                const propRaw = info.properties?.[PROP_KEY];
+                if (propRaw) {
+                    this.properties = this.properties || {};
+                    this.properties[PROP_KEY] = propRaw;
+                }
+            }
+            const res = origConfigure ? origConfigure.apply(this, arguments) : undefined;
+            sanitizeNullMetadataProps(this.properties);
+            if (info && typeof info === "object") {
+                const wStateNow = getWidget(this, "prompts_state");
+                const propRaw = info.properties?.[PROP_KEY];
+                if (wStateNow && typeof propRaw === "string" && propRaw.trim()) {
+                    const parsedProp = parseState(propRaw, null);
+                    let parsedWidget = null;
+                    if (typeof wStateNow.value === "string" && wStateNow.value.trim()) {
+                        try { parsedWidget = JSON.parse(wStateNow.value); } catch (_) {}
+                    }
+                    if (!parsedWidget || typeof parsedWidget.slotsCollapsed !== "boolean") {
+                        wStateNow.value = propRaw;
+                    } else if (typeof parsedProp.slotsCollapsed === "boolean" && parsedProp.slotsCollapsed !== parsedWidget.slotsCollapsed) {
+                        // Keep latest non-default state if one side has explicit slotsCollapsed
+                        parsedWidget.slotsCollapsed = parsedProp.slotsCollapsed;
+                        wStateNow.value = JSON.stringify(parsedWidget);
+                    }
+                }
+            }
+            if (!this._h3ccInitialized) {
+                setupContextConditioningUI(this);
+            } else {
+                this._h3ccRefreshFromNode?.();
+            }
+            return res;
+        };
+
         nodeType.prototype.onNodeCreated = function () {
             const res = origCreated ? origCreated.apply(this, arguments) : undefined;
             sanitizeNullMetadataProps(this.properties);
@@ -3695,22 +3903,16 @@ app.registerExtension({
             return res;
         };
 
-        const origConfigure = nodeType.prototype.onConfigure;
-        nodeType.prototype.onConfigure = function (info) {
-            if (info && typeof info === "object") {
-                sanitizeNullMetadataProps(info.properties);
-            }
-            const res = origConfigure ? origConfigure.apply(this, arguments) : undefined;
-            sanitizeNullMetadataProps(this.properties);
-            this._h3ccRefreshFromNode?.();
-            return res;
-        };
-
         const origSerialize = nodeType.prototype.onSerialize;
         nodeType.prototype.onSerialize = function (o) {
+            this._h3ccSaveState?.();
             sanitizeNullMetadataProps(this.properties);
             const res = origSerialize ? origSerialize.apply(this, arguments) : undefined;
             if (o && typeof o === "object") {
+                if (this.properties?.[PROP_KEY]) {
+                    o.properties = o.properties || {};
+                    o.properties[PROP_KEY] = this.properties[PROP_KEY];
+                }
                 sanitizeNullMetadataProps(o.properties);
             }
             return res;
