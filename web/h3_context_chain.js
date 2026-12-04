@@ -635,6 +635,38 @@ function _isHeaderEl(el) {
     return cls.includes("header") || cls.includes("title");
 }
 
+function _isForbiddenCollapseContainer(el, rootEl, card) {
+    if (!el || el.nodeType !== 1 || el === card) return true;
+    if (rootEl && (el === rootEl || el.contains(rootEl) || rootEl.contains(el))) return true;
+    if (_isHeaderEl(el)) return true;
+
+    const testId = String(el.getAttribute?.("data-testid") || "").toLowerCase();
+    if (testId && !testId.includes("slot")) return true;
+
+    const cls = String(el.className || "").toLowerCase();
+    if (
+        cls.includes("widget") ||
+        cls.includes("node-body") ||
+        cls.includes("node-content") ||
+        cls.includes("inner-wrapper")
+    ) {
+        return true;
+    }
+
+    if (
+        el.querySelector?.(
+            '[class*="widget"], [data-widget-name], .dom-widget, canvas, video, audio, input, select, textarea'
+        )
+    ) {
+        return true;
+    }
+
+    for (const ch of el.children || []) {
+        if (_isHeaderEl(ch)) return true;
+    }
+    return false;
+}
+
 function _applyDomCollapse(node, rootEl, collapsed) {
     if (typeof document === "undefined" || !node || !isVueNodesMode()) return;
     if (!isLiveGraphNode(node)) return;
@@ -648,15 +680,20 @@ function _applyDomCollapse(node, rootEl, collapsed) {
         return;
     }
 
-    const candidates = new Set();
-    const bySel = card.querySelectorAll('[data-slot-name], .lg-slot, .comfy-slot, .slot-row, [class*="slot"]');
-    for (const el of bySel) {
-        if (rootEl && (el === rootEl || rootEl.contains(el) || el.contains(rootEl))) continue;
-        const nameAttr = (el.getAttribute?.("data-slot-name") || el.dataset?.slotName || "").trim();
-        const txt = nameAttr || (el.textContent || "").trim();
-        if ((txt && SLOT_PATTERN.test(txt)) || (nameAttr && SLOT_PATTERN.test(nameAttr))) {
-            candidates.add(el);
+    const prev = card.querySelectorAll('[data-h3cc-io-collapsed="1"]');
+    for (const el of prev) {
+        if (_isForbiddenCollapseContainer(el, rootEl, card)) {
+            _restoreSlotEl(el);
         }
+    }
+
+    const candidates = new Set();
+    const bySel = card.querySelectorAll(
+        '[data-slot-key], [data-slot-name], .lg-slot, .comfy-slot, .slot-row, [class*="node-slot"], [class*="lg-slot"]'
+    );
+    for (const el of bySel) {
+        if (_isForbiddenCollapseContainer(el, rootEl, card)) continue;
+        candidates.add(el);
     }
 
     if (candidates.size === 0) {
@@ -667,7 +704,7 @@ function _applyDomCollapse(node, rootEl, collapsed) {
             const t = (el.textContent || "").trim();
             if (t && SLOT_PATTERN.test(t)) {
                 const row = el.closest('[class*="slot"], [class*="row"]') || el.parentElement;
-                if (row && row !== card && (!rootEl || !row.contains(rootEl))) {
+                if (row && !_isForbiddenCollapseContainer(row, rootEl, card)) {
                     candidates.add(row);
                 }
             }
@@ -681,16 +718,7 @@ function _applyDomCollapse(node, rootEl, collapsed) {
         let cur = sc;
         while (cur.parentElement && cur.parentElement !== card) {
             const parent = cur.parentElement;
-            if (rootEl && parent.contains(rootEl)) break;
-            if (_isHeaderEl(parent)) break;
-            let hasHeaderSibling = false;
-            for (const ch of parent.children) {
-                if (ch !== cur && _isHeaderEl(ch)) {
-                    hasHeaderSibling = true;
-                    break;
-                }
-            }
-            if (hasHeaderSibling) break;
+            if (_isForbiddenCollapseContainer(parent, rootEl, card)) break;
             cur = parent;
         }
         containers.add(cur);
@@ -821,7 +849,7 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
         if (!node) return;
         if (isVueNodesMode()) {
             clearCanvasSlotPositionsOnly();
-            node.widgets_start_y = collapsed ? 6 : undefined;
+            node.widgets_start_y = undefined;
             return;
         }
         if (collapsed) {
@@ -868,7 +896,7 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
                 const cur = Boolean(getCollapsed());
                 if (isVueNodesMode()) {
                     clearCanvasSlotPositionsOnly();
-                    node.widgets_start_y = cur ? 6 : undefined;
+                    node.widgets_start_y = undefined;
                     _applyDomCollapse(node, getRoot(), cur);
                 } else if (cur) {
                     syncCanvasPositions();
@@ -880,7 +908,7 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
                 const cur = Boolean(getCollapsed());
                 if (isVueNodesMode()) {
                     clearCanvasSlotPositionsOnly();
-                    node.widgets_start_y = cur ? 6 : undefined;
+                    node.widgets_start_y = undefined;
                     _applyDomCollapse(node, getRoot(), cur);
                 } else if (cur) {
                     syncCanvasPositions();
@@ -1063,14 +1091,14 @@ function hideRawWidget(node, name) {
     w.hidden = true;
     w.options = w.options || {};
     w.options.hidden = true;
+    w.computeSize = () => [0, -4];
+    w.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0, maxWidth: 0 });
     if (!isVueNodesMode()) {
         w.type = "converted-widget";
-        w.computeSize = () => [0, -4];
         w.draw = () => {};
-    } else {
-        w.computeLayoutSize = () => ({ minHeight: 0, maxHeight: 0, minWidth: 0, maxWidth: 0 });
     }
     if (w.element) w.element.style.display = "none";
+    if (w.inputEl) w.inputEl.style.display = "none";
     return w;
 }
 
@@ -1141,10 +1169,43 @@ function injectStylesOnce() {
     const style = document.createElement("style");
     style.id = "h3cc-styles";
     style.textContent = `
+        /* ComfyUI Frontend 1.61+ (Nodes 2.0): allow DOM widget wrapper to flex-fill node body cleanly */
+        :has(> .lg-node-widgets > .lg-node-widget .h3cc-root) {
+            min-height: 0px !important;
+        }
+        .lg-node-widget:has(.h3cc-root) {
+            flex: 1 1 0% !important;
+            height: auto !important;
+            min-height: 0px !important;
+            align-items: stretch !important;
+            grid-template-rows: minmax(0px, 1fr) !important;
+            overflow: hidden !important;
+        }
+        .lg-node-widget:has(.h3cc-root) > :has(.h3cc-root) {
+            align-self: stretch !important;
+            height: 100% !important;
+            min-height: 0px !important;
+            grid-template-rows: minmax(0px, 1fr) !important;
+        }
+        .lg-node-widget:has(.h3cc-root) > :has(.h3cc-root) > :has(.h3cc-root) {
+            height: 100% !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            min-width: 0px !important;
+            align-self: stretch !important;
+        }
+        .lg-node-widget .h3cc-root {
+            height: 100% !important;
+            max-height: 100% !important;
+            min-height: 0px !important;
+            width: 100% !important;
+            box-sizing: border-box !important;
+        }
         .h3cc-root {
             box-sizing: border-box;
             width: 100%;
             height: 100%;
+            min-height: 0;
             display: flex;
             flex-direction: column;
             gap: 5px;
@@ -1781,8 +1842,8 @@ function injectStylesOnce() {
         .h3cc-prompt-frame {
             display: flex;
             flex-direction: column;
-            flex: 1 1 auto;
-            min-height: 110px;
+            flex: 1 1 0%;
+            min-height: 64px;
             border: 1px solid #293346;
             border-radius: 6px;
             background: #131720;
@@ -3190,7 +3251,7 @@ function setupContextConditioningUI(node) {
         setCollapsed: (v) => {
             state.slotsCollapsed = Boolean(v);
         },
-        onAfterChange: () => saveState(),
+        onAfterChange: () => { saveState(); scheduleVueDomFit(); setTimeout(scheduleVueDomFit, 90); },
     });
 
     // --- Add DOM Widget ---
@@ -3205,15 +3266,19 @@ function setupContextConditioningUI(node) {
         domWidget.computeLayoutSize = () => ({
             minWidth: MIN_W,
             minHeight: MIN_DOM_H,
-            maxHeight: 1600,
+            maxHeight: undefined,
         });
 
         // In Nodes 1.0 (Canvas), stretch DOM widget height to fill remaining node space
         // so the prompt area never clips with empty gray space underneath.
+        // In Nodes 2.0 (Vue), skip Canvas draw overrides so Vue layout is not corrupted.
         if (typeof domWidget.draw === "function" && !domWidget.__h3ccDrawWrapped) {
             const origDraw = domWidget.draw;
             domWidget.__h3ccDrawWrapped = true;
             domWidget.draw = function (ctx, targetNode, widgetWidth, y, widgetHeight) {
+                if (isVueNodesMode()) {
+                    return origDraw.apply(this, arguments);
+                }
                 const hasSize = isSizePair(targetNode?.size);
                 const nodeH = hasSize ? Number(targetNode.size[1]) || 0 : 0;
                 const safeY = Number.isFinite(Number(y)) ? Math.max(0, Number(y)) : 0;
@@ -3223,12 +3288,20 @@ function setupContextConditioningUI(node) {
                         : Math.max(MIN_DOM_H, Math.round(Number(widgetHeight) || MIN_DOM_H));
                 this.computedHeight = availH;
                 if (this.element && this.element.style) {
+                    this.element.style.maxHeight = "";
                     this.element.style.height = `${availH}px`;
                 }
                 return origDraw.call(this, ctx, targetNode, widgetWidth, safeY, availH);
             };
         }
     }
+
+    // --- Nodes 2.0 (Frontend 1.61+) handled via pure CSS :has() rules in injectStylesOnce() ---
+    let vueCardObserver = null;
+    let vueObservedCard = null;
+    const scheduleVueDomFit = () => {
+        injectStylesOnce();
+    };
 
     // --- Node Lifecycle Hooks ---
     const prevOnResize = node.onResize;
@@ -3238,6 +3311,7 @@ function setupContextConditioningUI(node) {
             saveState();
         }
         ioCtrl.refreshCanvasIfCollapsed();
+        scheduleVueDomFit();
         return prevOnResize ? prevOnResize.apply(this, arguments) : undefined;
     };
 
@@ -3249,6 +3323,7 @@ function setupContextConditioningUI(node) {
         rebuildWindows(false);
         ioCtrl.updateButton();
         if (state.slotsCollapsed) ioCtrl.applyCollapse(true);
+        scheduleVueDomFit();
         return r;
     };
 
@@ -3341,6 +3416,8 @@ function setupContextConditioningUI(node) {
         if (Array.isArray(state.size)) {
             node.setSize([Math.max(MIN_W, state.size[0]), Math.max(440, state.size[1])]);
         }
+        scheduleVueDomFit();
+        setTimeout(scheduleVueDomFit, 90);
     };
 
     // --- Real-time Status & Progress Bar Event Listeners ---
@@ -3562,6 +3639,7 @@ function setupContextConditioningUI(node) {
         syncLinkedInputsAndControls();
         rebuildWindows(false);
         ioCtrl.updateButton();
+        if (isVueNodesMode()) scheduleVueDomFit();
     }, 200);
 
     const prevOnRemoved = node.onRemoved;
@@ -3575,6 +3653,8 @@ function setupContextConditioningUI(node) {
             api.removeEventListener("execution_success", onExecSuccess);
             api.removeEventListener("execution_error", onExecError);
         }
+        if (vueCardObserver) { try { vueCardObserver.disconnect(); } catch {} vueCardObserver = null; }
+        vueObservedCard = null;
         ioCtrl.cleanup();
         if (prevOnRemoved) return prevOnRemoved.apply(this, arguments);
     };
@@ -3591,6 +3671,9 @@ function setupContextConditioningUI(node) {
     } else if (!node.size || node.size[0] < DEFAULT_W || node.size[1] < DEFAULT_H) {
         node.setSize([Math.max(DEFAULT_W, node.size?.[0] || 0), Math.max(DEFAULT_H, node.size?.[1] || 0)]);
     }
+    scheduleVueDomFit();
+    setTimeout(scheduleVueDomFit, 90);
+    setTimeout(scheduleVueDomFit, 240);
 }
 
 app.registerExtension({
