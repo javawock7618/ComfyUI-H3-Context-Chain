@@ -7,6 +7,7 @@ An all-in-one custom node for **MiniMax-H3 (Ref2VA)** in ComfyUI that generates 
 ## Key Features
 
 - **Chained Context Windows (`chained-ccw`)**: Denoises overlapping windows sequentially in chronological order instead of averaging overlapping window predictions at every step, eliminating double-exposure ghosting during motion/pose transitions while keeping peak VRAM bounded to roughly one window.
+- **Single-Pass Mode (`none`)**: Disables context window splitting completely and runs a single full-length pass using `Global Prompt` + `Window #1` only—ideal for short clips or one-shot generation while keeping Ref2VA, Audio-Driven, 2nd-pass upscale, and deflicker.
 - **Native Window Mode Fallback**: Supports ComfyUI's native `IndexListContextHandler` fusion methods (`pyramid`, `overlap-linear`, `flat`, `relative`) and `freenoise` toggle for side-by-side comparison.
 - **Audio-Driven Mode (`Audio 1 Mode`: `reference` / `driven`)**: When `ref_audio_1` is connected (and its upstream loader is active), choose between standard Ref2VA audio conditioning (`reference`) or encoding the input audio directly into the initial AV audio latent (`driven`) with adjustable retention (`Audio Driven Str`).
 - **All-in-One Pipeline**: Combines Ref2VA reference encoding, per-window conditioning (`Global Prompt` + `Window #1..N`), 1st-pass sampling, optional 2nd-pass latent upscaling (`MiniMaxH3LatentUpscaleWithModel`), video/audio VAE decoding, and optional `VideoDeflicker` into a single node (`ComfyUIH3ContextChain`).
@@ -58,7 +59,7 @@ An all-in-one custom node for **MiniMax-H3 (Ref2VA)** in ComfyUI that generates 
 This pack also includes **`ComfyUI-H3-Context-Chain (Standalone)`** (`ComfyUIH3ContextChainStandalone`), a drop-in **`MODEL -> MODEL`** patch node that extends ComfyUI's native `MiniMaxH3ContextWindows` with **`chained-ccw`** while letting you freely wire native conditioners, samplers (`KSampler`, `SamplerCustomAdvanced`), LoRAs, and Audio-Driven setups.
 
 - **Drop-in Replacement**: Wire `MODEL` through **`ComfyUI-H3-Context-Chain (Standalone)`** instead of `MiniMaxH3ContextWindows` (do not chain both at the same time).
-- **Mode Selection**: Set `fuse_method` to **`chained-ccw`** for sequential non-averaging windows, or switch to native methods (`pyramid`, `overlap-linear`, `flat`, `relative`) with `freenoise` anytime.
+- **Mode Selection**: Set `fuse_method` to **`chained-ccw`** for sequential non-averaging windows, **`none`** for pure passthrough (context windows disabled), or switch to native methods (`pyramid`, `overlap-linear`, `flat`, `relative`) with `freenoise` anytime.
 - **Native Compatibility**:
   - Works with single or `ConditioningCombine`-chained multi-window conditionings (`split_conds_to_windows = True`).
   - Preserves upstream `denoise_mask` (including Audio-Driven audio latent masks) across windows.

@@ -344,7 +344,7 @@ def _run_chained_ccw_pass(
         latent_preview = None
 
     m = model.clone()
-    m.model_options.pop("context_handler", None)
+    _clear_context_wrappers(m)
 
     raw_samples = latent_image["samples"]
     is_av = isinstance(raw_samples, comfy.nested_tensor.NestedTensor)
@@ -502,6 +502,30 @@ def _run_chained_ccw_pass(
     return out_latent
 
 
+def _clear_context_wrappers(m):
+    """Remove any native context_handler or Standalone CCW OUTER_SAMPLE wrapper from a cloned model."""
+    m.model_options.pop("context_handler", None)
+    try:
+        from comfy.patcher_extension import WrappersMP
+        if hasattr(m, "remove_wrappers_with_key"):
+            m.remove_wrappers_with_key(WrappersMP.OUTER_SAMPLE, "h3_context_chain_ccw")
+    except Exception:
+        pass
+
+
+def _align_av_samples_device(samples, device=None):
+    """Ensure NestedTensor((video, audio)) components reside on the exact same device before pack_latents()."""
+    if isinstance(samples, comfy.nested_tensor.NestedTensor):
+        v, a = samples.unbind()
+        tgt_dev = device if device is not None else comfy.model_management.intermediate_device()
+        v2 = v.to(device=tgt_dev) if isinstance(v, torch.Tensor) else v
+        a2 = a.to(device=tgt_dev) if isinstance(a, torch.Tensor) else a
+        return comfy.nested_tensor.NestedTensor((v2, a2))
+    if isinstance(samples, torch.Tensor) and device is not None:
+        return samples.to(device=device)
+    return samples
+
+
 def _run_native_cw_pass(
     model,
     conditioning,
@@ -524,6 +548,7 @@ def _run_native_cw_pass(
         latent_preview = None
 
     m = model.clone()
+    _clear_context_wrappers(m)
     m.model_options["context_handler"] = comfy.context_windows.IndexListContextHandler(
         context_schedule=comfy.context_windows.get_matching_context_schedule(
             comfy.context_windows.ContextSchedules.STATIC_STANDARD
@@ -545,16 +570,17 @@ def _run_native_cw_pass(
         comfy.context_windows.create_sampler_sample_wrapper(m)
 
     guider = _make_basic_guider(m, conditioning)
+    dev = comfy.model_management.intermediate_device()
+    aligned_samples = _align_av_samples_device(latent_image["samples"], device=dev)
     denoise_mask = None
-    if driven_audio_mode and isinstance(latent_image["samples"], comfy.nested_tensor.NestedTensor):
-        v_s, a_s = latent_image["samples"].unbind()
-        dev = comfy.model_management.intermediate_device()
+    if driven_audio_mode and isinstance(aligned_samples, comfy.nested_tensor.NestedTensor):
+        v_s, a_s = aligned_samples.unbind()
         v_m = torch.ones((v_s.shape[0], 1, v_s.shape[2], 1, 1), dtype=torch.float32, device=dev)
         a_m_val = float(max(0.0, min(1.0, 1.0 - float(driven_audio_strength))))
         a_m = torch.full((a_s.shape[0], 1, 1, a_s.shape[-1]), a_m_val, dtype=torch.float32, device=dev)
         denoise_mask = comfy.nested_tensor.NestedTensor((v_m, a_m))
 
-    samples = comfy.sample.fix_empty_latent_channels(guider.model_patcher, latent_image["samples"], denoise_mask)
+    samples = comfy.sample.fix_empty_latent_channels(guider.model_patcher, aligned_samples, denoise_mask)
     noise = _prepare_window_noise(None, samples, int(base_seed))
 
     callback = None
@@ -580,6 +606,66 @@ def _run_native_cw_pass(
     return out_latent
 
 
+
+
+def _run_single_pass(
+    model,
+    conditioning,
+    latent_image,
+    base_seed: int,
+    sampler,
+    sigmas,
+    driven_audio_mode: bool = False,
+    driven_audio_strength: float = 1.0,
+):
+    """Single full-length sampling pass with no Context Windows / CCW splitting."""
+    import comfy.sample
+    try:
+        import latent_preview
+    except Exception:
+        latent_preview = None
+
+    m = model.clone()
+    _clear_context_wrappers(m)
+
+    guider = _make_basic_guider(m, conditioning)
+    dev = comfy.model_management.intermediate_device()
+    aligned_samples = _align_av_samples_device(latent_image["samples"], device=dev)
+    denoise_mask = None
+    if driven_audio_mode and isinstance(aligned_samples, comfy.nested_tensor.NestedTensor):
+        v_s, a_s = aligned_samples.unbind()
+        v_m = torch.ones((v_s.shape[0], 1, v_s.shape[2], 1, 1), dtype=torch.float32, device=dev)
+        a_m_val = float(max(0.0, min(1.0, 1.0 - float(driven_audio_strength))))
+        a_m = torch.full((a_s.shape[0], 1, 1, a_s.shape[-1]), a_m_val, dtype=torch.float32, device=dev)
+        denoise_mask = comfy.nested_tensor.NestedTensor((v_m, a_m))
+
+    samples = comfy.sample.fix_empty_latent_channels(guider.model_patcher, aligned_samples, denoise_mask)
+    noise = _prepare_window_noise(None, samples, int(base_seed))
+
+    callback = None
+    if latent_preview is not None:
+        try:
+            callback = latent_preview.prepare_callback(guider.model_patcher, max(1, sigmas.shape[-1] - 1))
+        except Exception:
+            callback = None
+
+    logging.info("[H3-Context-Chain] Single pass (fuse_method=none) | seed=%d", int(base_seed))
+    res = guider.sample(
+        noise,
+        samples,
+        sampler,
+        sigmas,
+        denoise_mask=denoise_mask,
+        callback=callback,
+        disable_pbar=False,
+        seed=int(base_seed),
+    )
+    out_latent = latent_image.copy()
+    out_latent["samples"] = res
+    out_latent.pop("noise_mask", None)
+    return out_latent
+
+
 class ComfyUIH3ContextChain:
     """All-in-One MiniMax H3 Context Conditioning + Chained CCW Sampler + Latent Upscale + Deflicker."""
 
@@ -588,7 +674,7 @@ class ComfyUIH3ContextChain:
         import comfy.samplers
         samplers = list(getattr(comfy.samplers.KSampler, "SAMPLERS", ["res_multistep", "euler"]))
         schedulers = list(getattr(comfy.samplers.KSampler, "SCHEDULERS", ["simple", "normal"]))
-        fuse_list = ["chained-ccw"] + list(
+        fuse_list = ["chained-ccw", "none"] + list(
             getattr(comfy.context_windows.ContextFuseMethods, "LIST_STATIC", ["pyramid", "overlap-linear", "flat", "relative"])
         )
         return {
@@ -767,7 +853,8 @@ class ComfyUIH3ContextChain:
         aligned_ctx_ov = info["aligned_ctx_ov"]
         ctx_len_lat = info["ctx_len_lat"]
         ctx_ov_lat = info["ctx_ov_lat"]
-        windows = info["windows"]
+        use_none = str(fuse_method) == "none"
+        windows = [(0, info["total_lat"])] if use_none else info["windows"]
         num_windows = len(windows)
 
         # 2. Conditioning stage (0% -> 20%)
@@ -917,7 +1004,19 @@ class ComfyUIH3ContextChain:
         sigmas_p1 = _calculate_sigmas(model, scheduler, int(steps), 1.0)
         use_ccw = str(fuse_method) == "chained-ccw"
 
-        if use_ccw:
+        if use_none:
+            _send_h3cc_progress(unique_id, "Sampling (Single)...", 0.25, 0, 1)
+            pass1_latent = _run_single_pass(
+                model=model,
+                conditioning=combined_cond,
+                latent_image=latent,
+                base_seed=int(noise_seed),
+                sampler=sampler,
+                sigmas=sigmas_p1,
+                driven_audio_mode=bool(use_driven_audio),
+                driven_audio_strength=float(audio_driven_strength),
+            )
+        elif use_ccw:
             pass1_latent = _run_chained_ccw_pass(
                 model=model,
                 conditioning=combined_cond,
@@ -985,13 +1084,26 @@ class ComfyUIH3ContextChain:
             )
             up_v_tensor = up_v_dict["samples"]
             if p1_a is not None:
-                up_av_latent = {"samples": comfy.nested_tensor.NestedTensor((up_v_tensor, p1_a))}
+                p1_a_aligned = p1_a.to(device=up_v_tensor.device) if isinstance(p1_a, torch.Tensor) else p1_a
+                up_av_latent = {"samples": comfy.nested_tensor.NestedTensor((up_v_tensor, p1_a_aligned))}
             else:
                 up_av_latent = {"samples": up_v_tensor}
 
             sigmas_p2 = _calculate_sigmas(model, scheduler, int(upscale_steps), float(upscale_denoise))
             if sigmas_p2.numel() > 1:
-                if use_ccw:
+                if use_none:
+                    _send_h3cc_progress(unique_id, "Upscaling (Single)...", 0.65, 0, 1)
+                    pass2_latent = _run_single_pass(
+                        model=model,
+                        conditioning=combined_cond,
+                        latent_image=up_av_latent,
+                        base_seed=int(noise_seed),
+                        sampler=sampler,
+                        sigmas=sigmas_p2,
+                        driven_audio_mode=bool(use_driven_audio),
+                        driven_audio_strength=float(audio_driven_strength),
+                    )
+                elif use_ccw:
                     pass2_latent = _run_chained_ccw_pass(
                         model=model,
                         conditioning=combined_cond,
@@ -1160,8 +1272,8 @@ def _create_standalone_ccw_outer_sample_wrapper(
     ):
         latent_shapes = kwargs.get("latent_shapes", None)
         was_packed = False
-        unpack_fn = getattr(comfy.nested_tensor, "unpack_latents", None)
-        pack_fn = getattr(comfy.nested_tensor, "pack_latents", None)
+        unpack_fn = getattr(comfy.utils, "unpack_latents", None) or getattr(comfy.nested_tensor, "unpack_latents", None)
+        pack_fn = getattr(comfy.utils, "pack_latents", None) or getattr(comfy.nested_tensor, "pack_latents", None)
 
         is_av = isinstance(latent_image, comfy.nested_tensor.NestedTensor)
         if is_av:
@@ -1314,13 +1426,16 @@ def _create_standalone_ccw_outer_sample_wrapper(
                 exec_noise = win_noise
                 exec_mask = win_mask
                 if was_packed and is_av and callable(pack_fn):
-                    exec_samples, _ = pack_fn((win_v, win_a)) if isinstance(pack_fn((win_v, win_a)), tuple) else (pack_fn((win_v, win_a)), None)
+                    pk_s = pack_fn((win_v, win_a))
+                    exec_samples = pk_s[0] if isinstance(pk_s, tuple) else pk_s
                     nv_w, na_w = win_noise.unbind()
                     pk_n = pack_fn((nv_w, na_w))
                     exec_noise = pk_n[0] if isinstance(pk_n, tuple) else pk_n
                     if win_mask is not None and isinstance(win_mask, comfy.nested_tensor.NestedTensor):
                         mv_w, ma_w = win_mask.unbind()
-                        pk_m = pack_fn((mv_w, ma_w))
+                        mv_full = torch.broadcast_to(mv_w, win_v.shape).contiguous()
+                        ma_full = torch.broadcast_to(ma_w, win_a.shape).contiguous()
+                        pk_m = pack_fn((mv_full, ma_full))
                         exec_mask = pk_m[0] if isinstance(pk_m, tuple) else pk_m
 
                 logging.info(
@@ -1391,7 +1506,7 @@ class ComfyUIH3ContextChainStandalone:
 
     @classmethod
     def INPUT_TYPES(cls):
-        fuse_list = ["chained-ccw"] + list(
+        fuse_list = ["chained-ccw", "none"] + list(
             getattr(comfy.context_windows.ContextFuseMethods, "LIST_STATIC", ["pyramid", "overlap-linear", "flat", "relative"])
         )
         return {
@@ -1413,7 +1528,7 @@ class ComfyUIH3ContextChainStandalone:
                 }),
                 "fuse_method": (fuse_list, {
                     "default": "chained-ccw",
-                    "tooltip": "'chained-ccw' runs sequential non-averaging windows; other modes use ComfyUI native Context Windows.",
+                    "tooltip": "'chained-ccw' runs sequential non-averaging windows; 'none' disables context windows (passthrough); other modes use ComfyUI native Context Windows.",
                 }),
                 "freenoise": ("BOOLEAN", {
                     "default": False,
@@ -1486,7 +1601,10 @@ class ComfyUIH3ContextChainStandalone:
         if hasattr(m, "remove_wrappers_with_key"):
             m.remove_wrappers_with_key(WrappersMP.OUTER_SAMPLE, self.WRAPPER_KEY)
 
-        if str(fuse_method) == "chained-ccw":
+        if str(fuse_method) == "none":
+            m.model_options.pop("context_handler", None)
+            logging.info("[H3-Context-Chain (Standalone)] fuse_method=none; context windows disabled (passthrough).")
+        elif str(fuse_method) == "chained-ccw":
             # Strip any native context_handler to avoid double-slicing
             m.model_options.pop("context_handler", None)
             wrapper = _create_standalone_ccw_outer_sample_wrapper(

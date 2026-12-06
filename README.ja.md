@@ -7,6 +7,7 @@ ComfyUI で **MiniMax-H3（Ref2VA）** を使って **15秒以上の長尺動画
 ## 主な特徴
 
 - **Chained Context Windows（`chained-ccw`）**：オーバーラップ区間の予測を毎ステップ平均化するのではなく、時間順に 1 ウィンドウずつデノイズして引き継ぎます。動きや姿勢が変わる境界での二重露光（残像）を防ぎつつ、ピーク VRAM を概ね 1 ウィンドウ分に抑えます。
+- **単一パスモード（`none` / コンテキストチェーンなし）**：`Fuse` を **`none`** にするとウィンドウ分割を無効化し、`Global Prompt` ＋ `Window #1` のみでフル尺を一括生成します。Ref2VA・Audio-Driven・2パス目アップスケール・Deflicker はそのまま活かせます。
 - **ネイティブ Context Windows 切替にも対応**：従来の `IndexListContextHandler`（`pyramid` / `overlap-linear` / `flat` / `relative`）や `freenoise` の ON/OFF にも切り替えられるため、挙動比較が可能です。
 - **Audio-Driven モード（`Audio 1 Mode`: `reference` / `driven`）**：`ref_audio_1` が接続され（上流ノードが有効な状態）、従来の Ref2VA 参照音声コンディショニング（`reference`）か、入力音声を直接 AV の音声 Latent にエンコードして映像を駆動する **`driven`** モードかを切り替えられます（強度調整 `Audio Driven Str` 対応）。
 - **オールインワンパイプライン（`ComfyUIH3ContextChain`）**：Ref2VA 参照エンコード、ウィンドウ別 Conditioning（`Global Prompt` ＋ `Window #1..N`）、1パス目サンプリング、2パス目 Latent Upscale（`MiniMaxH3LatentUpscaleWithModel`）、映像/音声 VAE デコード、任意での `VideoDeflicker` までを 1 ノードで完結します。
@@ -58,7 +59,7 @@ ComfyUI で **MiniMax-H3（Ref2VA）** を使って **15秒以上の長尺動画
 本パックには、AIO 版に加えて **`MODEL → MODEL`** のパッチノード **`ComfyUI-H3-Context-Chain (Standalone)`**（`ComfyUIH3ContextChainStandalone`）も同梱しています。ComfyUI 標準の `MiniMaxH3ContextWindows` に **`chained-ccw`** を追加した上位互換ノードとして動作し、ネイティブのコンディショナー、サンプラー（`KSampler` / `SamplerCustomAdvanced`）、LoRA、Audio-Driven 構成などを自由に組み合わせられます。
 
 - **入れ替え利用**：既存ワークフローの `MiniMaxH3ContextWindows` の代わりに `MODEL` 経路へ挟むだけで動作します（二重分割を防ぐため標準の `MiniMaxH3ContextWindows` とは併用しないでください）。
-- **方式切替**：`fuse_method` を **`chained-ccw`** にすると平均化なしの逐次ウィンドウ生成、それ以外（`pyramid` / `overlap-linear` / `flat` / `relative`）を選ぶとネイティブ Context Windows 方式で動作します。
+- **方式切替**：`fuse_method` を **`chained-ccw`** にすると平均化なしの逐次ウィンドウ生成、**`none`** にするとパッチを外した素通し（パススルー）、それ以外（`pyramid` / `overlap-linear` / `flat` / `relative`）を選ぶとネイティブ Context Windows 方式で動作します。
 - **ネイティブ構成との親和性**：
   - 単一プロンプトのほか、`ConditioningCombine` でまとめた複数コンディショニングのウィンドウ別割り当て（`split_conds_to_windows = True`）に対応。
   - 上流から渡された `denoise_mask`（Audio-Driven の音声マスク等）を各ウィンドウへ引き継ぎ可能。
