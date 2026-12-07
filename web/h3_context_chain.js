@@ -48,6 +48,7 @@ const COMPACT_WIDGET_NAMES = [
     "prompts_state",
     "audio_mode",
     "audio_driven_strength",
+    "upscale_fuse_method",
 ];
 
 // Dynamic auto-grow input groups: start with _1, grow up to max as connected
@@ -888,13 +889,37 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
         }
     };
 
-    const syncCollapsedDom = () => {
+    let lastCollapsedCard = null;
+    const followupTimers = [];
+
+    const clearFollowupTimers = () => {
+        while (followupTimers.length > 0) {
+            clearTimeout(followupTimers.pop());
+        }
+    };
+
+    const syncCollapsedDom = (forceDom = false) => {
+        if (!isLiveGraphNode(node)) return;
         ensureRegistered();
         const cur = Boolean(getCollapsed());
         if (isVueNodesMode()) {
             clearCanvasSlotPositionsOnly();
             node.widgets_start_y = undefined;
-            if (cur) _applyDomCollapse(node, getRoot(), true);
+            if (cur) {
+                const rootEl = getRoot();
+                const card = _findNodeCard(node, rootEl);
+                const needsDom =
+                    forceDom ||
+                    !card ||
+                    card !== lastCollapsedCard ||
+                    !card.querySelector(".h3cc-io-collapsed-slot");
+                if (needsDom) {
+                    _applyDomCollapse(node, rootEl, true);
+                    lastCollapsedCard = card;
+                }
+            } else {
+                lastCollapsedCard = null;
+            }
         } else if (cur) {
             syncCanvasPositions();
         }
@@ -905,27 +930,35 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
         updateButton();
         const collapsed = Boolean(getCollapsed());
         applyCanvasMode(collapsed);
-        if (isVueNodesMode()) _applyDomCollapse(node, getRoot(), collapsed);
+        if (isVueNodesMode()) {
+            const rootEl = getRoot();
+            _applyDomCollapse(node, rootEl, collapsed);
+            lastCollapsedCard = collapsed ? _findNodeCard(node, rootEl) : null;
+        }
         node.setDirtyCanvas?.(true, true);
         app.graph?.setDirtyCanvas?.(true, true);
         if (scheduleFollowup) {
+            clearFollowupTimers();
             const runFollowup = () => {
+                if (!isLiveGraphNode(node)) return;
                 ensureRegistered();
                 updateButton();
                 const cur = Boolean(getCollapsed());
                 if (isVueNodesMode()) {
                     clearCanvasSlotPositionsOnly();
                     node.widgets_start_y = undefined;
-                    _applyDomCollapse(node, getRoot(), cur);
+                    const rootEl = getRoot();
+                    _applyDomCollapse(node, rootEl, cur);
+                    lastCollapsedCard = cur ? _findNodeCard(node, rootEl) : null;
                 } else if (cur) {
                     syncCanvasPositions();
                 }
                 app.graph?.setDirtyCanvas?.(true, true);
             };
             requestAnimationFrame(runFollowup);
-            setTimeout(runFollowup, 80);
-            setTimeout(runFollowup, 250);
-            setTimeout(runFollowup, 550);
+            followupTimers.push(setTimeout(runFollowup, 80));
+            followupTimers.push(setTimeout(runFollowup, 250));
+            followupTimers.push(setTimeout(runFollowup, 550));
         }
     };
 
@@ -989,7 +1022,11 @@ function installCollapsibleIoSlots(node, { buttonEl, getRoot, getCollapsed, setC
                 syncCanvasPositions();
             }
         },
-        cleanup: () => _ioRegistry.delete(node),
+        cleanup: () => {
+            clearFollowupTimers();
+            lastCollapsedCard = null;
+            _ioRegistry.delete(node);
+        },
     };
 }
 
@@ -1432,7 +1469,7 @@ function injectStylesOnce() {
             align-items: center;
         }
         .h3cc-param-row.row1 { grid-template-columns: 1.05fr 1fr 1fr 1fr 1fr; }
-        .h3cc-param-row.row2 { grid-template-columns: 0.95fr 1.15fr 1.05fr 0.72fr; }
+        .h3cc-param-row.row2 { grid-template-columns: 0.92fr 1.08fr 1.02fr 1.02fr 0.62fr; }
         /* Bridge-style Sampler & Upscale panel */
         .h3cc-bridge-card {
             background: #141922;
@@ -2064,6 +2101,7 @@ function setupContextConditioningUI(node) {
     const wRefSize = getWidget(node, "ref_image_size");
     const wJoinMode = getWidget(node, "prompt_join_mode");
     const wFuse = getWidget(node, "fuse_method");
+    const wUpFuse = getWidget(node, "upscale_fuse_method");
     const wFreenoise = getWidget(node, "freenoise");
     const wState = getWidget(node, "prompts_state");
 
@@ -2225,6 +2263,7 @@ function setupContextConditioningUI(node) {
             const next = Number(clampNum(cur + dir * 0.5, 0.2, 150.0, 20.0).toFixed(1));
             inpDur.value = next.toFixed(1);
             commitWidget(wDur, next);
+            autoFitPass2WindowIfNeeded();
             rebuildWindows(false);
         }
     );
@@ -2284,6 +2323,8 @@ function setupContextConditioningUI(node) {
     const inpH = hCtl.inp;
     const inpLen = lenCtl.inp;
     const inpOv = ovCtl.inp;
+    const lenSpinBtns = Array.from(lenCtl.box.querySelectorAll("button"));
+    const ovSpinBtns = Array.from(ovCtl.box.querySelectorAll("button"));
 
     const fldDur = makeField("Dur (s)", durCtl.box, "Target duration (seconds). Overridden by duration_in.", "IN");
     const fldW = makeField("Width", wCtl.box, "Video width (multiple of 32). Overridden by width_in.", "IN");
@@ -2329,6 +2370,19 @@ function setupContextConditioningUI(node) {
         selFuse.appendChild(opt);
     }
 
+    const selUpFuse = document.createElement("select");
+    selUpFuse.className = "h3cc-select";
+    const upFuseOpts =
+        Array.isArray(wUpFuse?.options?.values) && wUpFuse.options.values.length > 0
+            ? wUpFuse.options.values
+            : ["same", "chained-ccw", "none", "pyramid", "overlap-linear", "flat", "relative"];
+    for (const val of upFuseOpts) {
+        const opt = document.createElement("option");
+        opt.value = String(val);
+        opt.textContent = String(val);
+        selUpFuse.appendChild(opt);
+    }
+
     const btnFreenoise = document.createElement("button");
     btnFreenoise.type = "button";
     btnFreenoise.className = "h3cc-toggle-btn";
@@ -2346,6 +2400,7 @@ function setupContextConditioningUI(node) {
         updateFreenoiseBtn(next);
     });
 
+    const fldUpFuse = makeField("Up Fuse", selUpFuse, "Pass 2 (Latent Upscale) context window mode ('same' follows Fuse; pick 'chained-ccw' or native to split Pass 2 even when Pass 1 is 'none')");
     const fldFreenoise = makeField("FreeNoise", btnFreenoise, "FreeNoise shuffling (native Context Windows modes)");
     const row2 = document.createElement("div");
     row2.className = "h3cc-param-row row2";
@@ -2353,6 +2408,7 @@ function setupContextConditioningUI(node) {
         makeField("Ref Size", selRefSize, "Ref2VA reference image scaling"),
         makeField("Prompt Join", selJoinMode, "How Global and Window prompts are combined"),
         makeField("Fuse", selFuse, "Context window mode ('chained-ccw', 'none' = single pass, or native)"),
+        fldUpFuse,
         fldFreenoise
     );
 
@@ -2605,6 +2661,13 @@ function setupContextConditioningUI(node) {
         const numUpSteps = makeBridgeNumber(wUpSteps, { min: 1, max: 50, step: 1, decimals: 0, fallback: 3 });
         const numUpDen = makeBridgeNumber(wUpDenoise, { min: 0.05, max: 1.0, step: 0.05, decimals: 2, fallback: 0.30 });
 
+        chkUp.addEventListener("change", () => {
+            syncLinkedInputsAndControls();
+            autoFitPass2WindowIfNeeded();
+            syncLinkedInputsAndControls();
+            rebuildWindows(true);
+        });
+
         const rUpEn = makeBridgeRow("Latent Upscale", chkUp, "Enable 2nd-pass Latent Upscale (skipped if model unconnected)");
         const rUpScale = makeBridgeRow("Upscale Scale", numUpScale.box, "Resolution multiplier for 2nd-pass upscale");
         const rUpSteps = makeBridgeRow("Upscale Steps", numUpSteps.box, "2nd-pass sampling steps");
@@ -2628,6 +2691,7 @@ function setupContextConditioningUI(node) {
         audDiv.className = "h3cc-b-div";
         const selAudMode = makeBridgeSelect(wAudioMode, ["reference", "driven"]);
         const numAudStr = makeBridgeNumber(wAudioStr, { min: 0.0, max: 1.0, step: 0.05, decimals: 2, fallback: 1.0 });
+        const numAudStrBtns = Array.from(numAudStr.box.querySelectorAll("button"));
 
         const rAudMode = makeBridgeRow("Audio 1 Mode", selAudMode, "When ref_audio_1 is connected: 'reference' (Ref2VA conditioning) or 'driven' (encode into audio latent)");
         const rAudStr = makeBridgeRow("Audio Driven Str", numAudStr.box, "In 'driven' mode, audio latent lock strength (1.00 = exact driven audio)");
@@ -2658,7 +2722,11 @@ function setupContextConditioningUI(node) {
                 ? "Auto-randomize ON (click to fix seed, Shift+click to roll now)"
                 : "Seed Fixed (click to enable auto-randomize, Shift+click to roll now)";
 
-            const isCcw = String(wFuse?.value ?? "chained-ccw") === "chained-ccw";
+            const upOn = Boolean(wEnUp?.value);
+            const p1FuseVal = String(wFuse?.value ?? "chained-ccw");
+            const rawUpFuseVal = String(wUpFuse?.value ?? "same");
+            const effP2FuseVal = rawUpFuseVal === "same" ? p1FuseVal : rawUpFuseVal;
+            const isCcw = p1FuseVal === "chained-ccw" || (upOn && effP2FuseVal === "chained-ccw");
             for (const el of [ccwDiv, rAnchorV, rAnchorA, rAudFade, rSeedOff]) {
                 el.style.display = isCcw ? "" : "none";
             }
@@ -2667,7 +2735,6 @@ function setupContextConditioningUI(node) {
             if (document.activeElement !== numAudFade.inp) numAudFade.inp.value = numAudFade.fmt(Number(wAudFade?.value ?? 2));
             chkSeedOff.checked = Boolean(wSeedOff?.value);
 
-            const upOn = Boolean(wEnUp?.value);
             chkUp.checked = upOn;
             for (const el of [rUpScale, rUpSteps, rUpDen]) el.classList.toggle("dimmed", !upOn);
             if (document.activeElement !== numUpScale.inp) numUpScale.inp.value = numUpScale.fmt(Number(wUpScale?.value ?? 1.5));
@@ -2693,7 +2760,7 @@ function setupContextConditioningUI(node) {
             rAudStr.classList.toggle("disabled", !refAud1Linked);
             rAudStr.classList.toggle("dimmed", refAud1Linked && !isDrivenMode);
             numAudStr.inp.disabled = audStrDisabled;
-            for (const btn of numAudStr.box.querySelectorAll("button")) {
+            for (const btn of numAudStrBtns) {
                 btn.disabled = audStrDisabled;
             }
 
@@ -2701,7 +2768,7 @@ function setupContextConditioningUI(node) {
                 `${selSampler.value}/${selSched.value}`,
                 `${Math.round(Number(wSteps?.value ?? 8))}st`,
                 ...(refAud1Linked && isDrivenMode ? [`Aud:Driven(${Number(wAudioStr?.value ?? 1.0).toFixed(2)})`] : []),
-                upOn ? `Up ${Number(wUpScale?.value ?? 1.5).toFixed(1)}x` : "Up OFF",
+                upOn ? `Up ${Number(wUpScale?.value ?? 1.5).toFixed(1)}x${rawUpFuseVal !== "same" ? ` (${rawUpFuseVal})` : ""}` : "Up OFF",
                 defOn ? `Def ${Number(wDefStr?.value ?? 1.0).toFixed(2)}` : "Def OFF",
             ];
             bSummary.textContent = parts.join(" • ");
@@ -2974,18 +3041,30 @@ function setupContextConditioningUI(node) {
         selRefSize.value = String(wRefSize?.value ?? "match");
         selJoinMode.value = String(wJoinMode?.value ?? "global_then_window");
         if (wFuse?.value != null) selFuse.value = String(wFuse.value);
+        if (wUpFuse?.value != null) selUpFuse.value = String(wUpFuse.value);
         updateFreenoiseBtn(wFreenoise?.value ?? true);
 
-        const isNoneFuse = String(wFuse?.value ?? "chained-ccw") === "none";
-        const isCcwFuse = String(wFuse?.value ?? "chained-ccw") === "chained-ccw";
-        fldLen.classList.toggle("disabled", isNoneFuse);
-        fldOv.classList.toggle("disabled", isNoneFuse);
-        inpLen.disabled = isNoneFuse;
-        inpOv.disabled = isNoneFuse;
-        for (const btn of lenCtl.box.querySelectorAll("button")) btn.disabled = isNoneFuse;
-        for (const btn of ovCtl.box.querySelectorAll("button")) btn.disabled = isNoneFuse;
+        const p1Fuse = String(wFuse?.value ?? "chained-ccw");
+        const upEnabled = Boolean(getWidget(node, "enable_latent_upscale")?.value);
+        const rawP2Fuse = String(wUpFuse?.value ?? "same");
+        const effP2Fuse = rawP2Fuse === "same" ? p1Fuse : rawP2Fuse;
 
-        const fnDisabled = isNoneFuse || isCcwFuse;
+        fldUpFuse.classList.toggle("disabled", !upEnabled);
+        selUpFuse.disabled = !upEnabled;
+
+        const p1IsNone = p1Fuse === "none";
+        const p2UsesSplit = upEnabled && effP2Fuse !== "none";
+        const ctxDisabled = p1IsNone && !p2UsesSplit;
+        fldLen.classList.toggle("disabled", ctxDisabled);
+        fldOv.classList.toggle("disabled", ctxDisabled);
+        inpLen.disabled = ctxDisabled;
+        inpOv.disabled = ctxDisabled;
+        for (const btn of lenSpinBtns) btn.disabled = ctxDisabled;
+        for (const btn of ovSpinBtns) btn.disabled = ctxDisabled;
+
+        const p1UsesNative = !p1IsNone && p1Fuse !== "chained-ccw";
+        const p2UsesNative = p2UsesSplit && effP2Fuse !== "chained-ccw";
+        const fnDisabled = !p1UsesNative && !p2UsesNative;
         fldFreenoise.classList.toggle("disabled", fnDisabled);
         btnFreenoise.disabled = fnDisabled;
 
@@ -3004,6 +3083,63 @@ function setupContextConditioningUI(node) {
         syncAioControls?.();
     };
 
+    let lastAutoFitP2Frames = null;
+
+    const autoFitPass2WindowIfNeeded = () => {
+        const p1Fuse = String(wFuse?.value ?? selFuse.value ?? "chained-ccw");
+        if (p1Fuse !== "none") return false;
+        const upOn = Boolean(getWidget(node, "enable_latent_upscale")?.value);
+        if (!upOn) return false;
+        const rawP2 = String(wUpFuse?.value ?? selUpFuse.value ?? "same");
+        const effP2 = rawP2 === "same" ? p1Fuse : rawP2;
+        if (effP2 === "none") return false;
+
+        const lenLinked = isInputConnected(node, "ctx_len_in");
+        const ovLinked = isInputConnected(node, "overlap_in");
+        if (lenLinked || ovLinked) return false;
+
+        const durLinked = isInputConnected(node, "duration_in");
+        const dur = durLinked && linkedPreview.duration !== null
+            ? linkedPreview.duration
+            : Number(wDur?.value ?? 20.0);
+
+        // Anchor auto-fit to standard 124/39 baseline so repeated Dur or Up Fuse changes never drift
+        const baseRef = computeH3Windows(dur, 124, 39);
+        lastAutoFitP2Frames = baseRef.totalFrames;
+
+        let targetLen = 124;
+        let targetOv = 39;
+        if (baseRef.totalFrames > 124) {
+            if (baseRef.pullbackLat === 0 && baseRef.windows.length >= 2) {
+                targetLen = baseRef.ctxLenFrames;
+                targetOv = baseRef.ctxOvFrames;
+            } else {
+                const refOpts = computeFitOptions(baseRef, durLinked, false);
+                const refWinOpt = refOpts?.find((o) => o.kind === "window");
+                if (refWinOpt) {
+                    targetLen = refWinOpt.ctxLenFrames;
+                    targetOv = refWinOpt.ctxOvFrames;
+                } else {
+                    const curBase = computeH3Windows(dur, Number(wCtxLen?.value ?? 124), Number(wCtxOv?.value ?? 39));
+                    const curOpts = computeFitOptions(curBase, durLinked, false);
+                    const curWinOpt = curOpts?.find((o) => o.kind === "window");
+                    if (!curWinOpt) return false;
+                    targetLen = curWinOpt.ctxLenFrames;
+                    targetOv = curWinOpt.ctxOvFrames;
+                }
+            }
+        }
+
+        if (Number(wCtxLen?.value) !== targetLen || Number(wCtxOv?.value) !== targetOv) {
+            inpLen.value = String(targetLen);
+            inpOv.value = String(targetOv);
+            commitWidget(wCtxLen, targetLen);
+            commitWidget(wCtxOv, targetOv);
+            return true;
+        }
+        return false;
+    };
+
     const rebuildWindows = (force = false) => {
         const durLinked = isInputConnected(node, "duration_in");
         const lenLinked = isInputConnected(node, "ctx_len_in");
@@ -3012,13 +3148,27 @@ function setupContextConditioningUI(node) {
         const dur = durLinked && linkedPreview.duration !== null
             ? linkedPreview.duration
             : Number(wDur?.value ?? 20.0);
+        const isNoneFuse = String(wFuse?.value ?? "chained-ccw") === "none";
+        const upEnabledNow = Boolean(getWidget(node, "enable_latent_upscale")?.value);
+        const rawP2FuseNow = String(getWidget(node, "upscale_fuse_method")?.value ?? "same");
+        const effP2FuseNow = rawP2FuseNow === "same" ? String(wFuse?.value ?? "chained-ccw") : rawP2FuseNow;
+        const p2SplitOnNone = isNoneFuse && upEnabledNow && effP2FuseNow !== "none";
+
+        if (p2SplitOnNone && durLinked && !winLinked) {
+            const probeFrames = alignFrameCount(Math.max(5, Math.round((Number(dur) || 5) * FPS)));
+            if (lastAutoFitP2Frames !== null && lastAutoFitP2Frames !== probeFrames) {
+                autoFitPass2WindowIfNeeded();
+            } else if (lastAutoFitP2Frames === null) {
+                lastAutoFitP2Frames = probeFrames;
+            }
+        }
+
         const cLen = lenLinked && linkedPreview.ctxLen !== null
             ? linkedPreview.ctxLen
             : Number(wCtxLen?.value ?? 124);
         const cOv = ovLinked && linkedPreview.overlap !== null
             ? linkedPreview.overlap
             : Number(wCtxOv?.value ?? 39);
-        const isNoneFuse = String(wFuse?.value ?? "chained-ccw") === "none";
         const baseLayout = computeH3Windows(dur, cLen, cOv);
         const layout = isNoneFuse
             ? {
@@ -3039,7 +3189,8 @@ function setupContextConditioningUI(node) {
                 }],
             }
             : baseLayout;
-        const key = `${layout.totalFrames}|${layout.ctxLenFrames}|${layout.ctxOvFrames}|${layout.windows.length}|${durLinked ? 1 : 0}|${winLinked ? 1 : 0}|${isNoneFuse ? 1 : 0}`;
+
+        const key = `${layout.totalFrames}|${layout.ctxLenFrames}|${layout.ctxOvFrames}|${layout.windows.length}|${durLinked ? 1 : 0}|${winLinked ? 1 : 0}|${isNoneFuse ? 1 : 0}|${p2SplitOnNone ? effP2FuseNow : ""}`;
         if (!force && key === lastLayoutKey) return;
         lastLayoutKey = key;
 
@@ -3051,8 +3202,13 @@ function setupContextConditioningUI(node) {
         }
 
         if (isNoneFuse) {
-            statsEl.textContent = `${layout.totalSec.toFixed(1)}s (${layout.totalFrames}f / ${layout.totalLat} lat) • Single Pass (No Chain)`;
-            badgeEl.textContent = "Single";
+            if (p2SplitOnNone) {
+                statsEl.textContent = `${layout.totalSec.toFixed(1)}s (${layout.totalFrames}f / ${layout.totalLat} lat) • P1 Single • P2 ${effP2FuseNow} (${layout.ctxLenFrames}/${layout.ctxOvFrames}f)`;
+                badgeEl.textContent = `Single / P2 ${baseLayout.windows.length}W`;
+            } else {
+                statsEl.textContent = `${layout.totalSec.toFixed(1)}s (${layout.totalFrames}f / ${layout.totalLat} lat) • Single Pass (No Chain)`;
+                badgeEl.textContent = "Single";
+            }
         } else {
             statsEl.textContent = `${layout.totalSec.toFixed(1)}s (${layout.totalFrames}f / ${layout.totalLat} lat) • Win ${layout.ctxLenFrames}f • Ov ${layout.ctxOvFrames}f`;
             badgeEl.textContent = `${layout.windows.length} ${layout.windows.length === 1 ? "Window" : "Windows"}`;
@@ -3109,10 +3265,13 @@ function setupContextConditioningUI(node) {
         });
 
         // Update Tail-Overlap Fit suggestion bar
-        const fitOptions = computeFitOptions(layout, durLinked, winLinked);
+        const fitTargetLayout = p2SplitOnNone ? baseLayout : layout;
+        const fitOptions = computeFitOptions(fitTargetLayout, durLinked, winLinked);
         fitChipsEl.innerHTML = "";
         if (fitOptions && fitOptions.length > 0) {
-            fitLabelEl.textContent = `Tail +${layout.tailExtraSec.toFixed(1)}s (${layout.tailExtraFrames}f):`;
+            fitLabelEl.textContent = p2SplitOnNone
+                ? `P2 Tail +${fitTargetLayout.tailExtraSec.toFixed(1)}s (${fitTargetLayout.tailExtraFrames}f):`
+                : `Tail +${fitTargetLayout.tailExtraSec.toFixed(1)}s (${fitTargetLayout.tailExtraFrames}f):`;
             for (const opt of fitOptions) {
                 const chip = document.createElement("button");
                 chip.type = "button";
@@ -3233,6 +3392,7 @@ function setupContextConditioningUI(node) {
         const v = Number(clampNum(inpDur.value, 0.2, 150.0, 20.0).toFixed(1));
         inpDur.value = v.toFixed(1);
         commitWidget(wDur, v);
+        autoFitPass2WindowIfNeeded();
         rebuildWindows(false);
     };
     const applyW = () => {
@@ -3274,7 +3434,20 @@ function setupContextConditioningUI(node) {
 
     selRefSize.addEventListener("change", () => commitWidget(wRefSize, selRefSize.value));
     selJoinMode.addEventListener("change", () => commitWidget(wJoinMode, selJoinMode.value));
-    selFuse.addEventListener("change", () => { commitWidget(wFuse, selFuse.value); syncLinkedInputsAndControls(); rebuildWindows(true); });
+    selFuse.addEventListener("change", () => {
+        commitWidget(wFuse, selFuse.value);
+        syncLinkedInputsAndControls();
+        autoFitPass2WindowIfNeeded();
+        syncLinkedInputsAndControls();
+        rebuildWindows(true);
+    });
+    selUpFuse.addEventListener("change", () => {
+        commitWidget(wUpFuse, selUpFuse.value);
+        syncLinkedInputsAndControls();
+        autoFitPass2WindowIfNeeded();
+        syncLinkedInputsAndControls();
+        rebuildWindows(true);
+    });
 
     attachHorizontalDragNumber(inpDur, {
         min: 0.2,
@@ -3284,6 +3457,7 @@ function setupContextConditioningUI(node) {
         pxPerStep: 8,
         onDragChange: (v) => {
             commitWidget(wDur, v);
+            autoFitPass2WindowIfNeeded();
             rebuildWindows(false);
         },
         onDragEnd: applyDur,
@@ -3487,6 +3661,10 @@ function setupContextConditioningUI(node) {
         const wAm = getWidget(node, "audio_mode");
         if (wAm && wAm.value !== "reference" && wAm.value !== "driven") {
             wAm.value = "reference";
+        }
+        const wUf = getWidget(node, "upscale_fuse_method");
+        if (wUf && (typeof wUf.value !== "string" || !wUf.value.trim())) {
+            wUf.value = "same";
         }
     };
 
@@ -3723,12 +3901,20 @@ function setupContextConditioningUI(node) {
     }
 
     const pollTimer = setInterval(() => {
-        if (!node.graph) return;
+        if (typeof document !== "undefined" && document.hidden) return;
+        if (!isLiveGraphNode(node)) return;
         syncLinkedInputsAndControls();
         rebuildWindows(false);
         ioCtrl.updateButton();
-        ioCtrl.syncCollapsedDom();
-    }, 200);
+        ioCtrl.syncCollapsedDom(false);
+    }, 500);
+
+    const prevOnAdded = node.onAdded;
+    node.onAdded = function () {
+        const res = prevOnAdded ? prevOnAdded.apply(this, arguments) : undefined;
+        ioCtrl.applyCollapse(true);
+        return res;
+    };
 
     const prevOnRemoved = node.onRemoved;
     node.onRemoved = function () {
@@ -3752,9 +3938,9 @@ function setupContextConditioningUI(node) {
     rebuildWindows(true);
     ioCtrl.applyCollapse(true);
 
-    if (Array.isArray(state.size)) {
+    if (isSizePair(state.size)) {
         node.setSize([Math.max(MIN_W, state.size[0]), Math.max(440, state.size[1])]);
-    } else if (!node.size || node.size[0] < DEFAULT_W || node.size[1] < DEFAULT_H) {
+    } else if (!isSizePair(node.size) || node.size[0] < DEFAULT_W || node.size[1] < DEFAULT_H) {
         node.setSize([Math.max(DEFAULT_W, node.size?.[0] || 0), Math.max(DEFAULT_H, node.size?.[1] || 0)]);
     }
 }

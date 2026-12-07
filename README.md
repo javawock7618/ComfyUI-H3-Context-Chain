@@ -1,97 +1,119 @@
 # ComfyUI-H3-Context-Chain
 
-An all-in-one custom node for **MiniMax-H3 (Ref2VA)** in ComfyUI that generates **15s+ long-form videos** with **Chained Context Windows (CCW)**, **Audio-Driven** generation, built-in sampling, 2nd-pass latent upscaling, VAE/audio decoding, and video deflickering—without overlap-averaging ghosting or single-pass OOM spikes.
+**Language:** **English** | [日本語 (Japanese)](README.ja.md)
+
+All-in-one **MiniMax-H3 Ref2VA** custom node pack for ComfyUI featuring **Chained Context Windows (`chained-ccw`)**, **independent Pass 2 Latent Upscale splitting (`Up Fuse`)**, **Audio-Driven generation**, **cross-run CPU LRU conditioning caching**, and full **Nodes 1.0 & Nodes 2.0 (Frontend 1.61+)** support.
+
+Includes two nodes:
+1. **`ComfyUI-H3-Context-Chain`** (`ComfyUIH3ContextChain`) — All-in-one Ref2VA conditioning, interactive overlap timeline, built-in sampler, Pass 2 Latent Upscale (with clean Pass 1 audio isolation), VAE Decode, and VideoDeflicker.
+2. **`ComfyUI-H3-Context-Chain (Standalone)`** (`ComfyUIH3ContextChainStandalone`) — Drop-in `MODEL -> MODEL` patch node that adds `chained-ccw` alongside native Context Windows for custom native workflows.
 
 ---
 
 ## Key Features
 
-- **Chained Context Windows (`chained-ccw`)**: Denoises overlapping windows sequentially in chronological order instead of averaging overlapping window predictions at every step, eliminating double-exposure ghosting during motion/pose transitions while keeping peak VRAM bounded to roughly one window.
-- **Single-Pass Mode (`none`)**: Disables context window splitting completely and runs a single full-length pass using `Global Prompt` + `Window #1` only—ideal for short clips or one-shot generation while keeping Ref2VA, Audio-Driven, 2nd-pass upscale, and deflicker.
-- **Native Window Mode Fallback**: Supports ComfyUI's native `IndexListContextHandler` fusion methods (`pyramid`, `overlap-linear`, `flat`, `relative`) and `freenoise` toggle for side-by-side comparison.
-- **Audio-Driven Mode (`Audio 1 Mode`: `reference` / `driven`)**: When `ref_audio_1` is connected (and its upstream loader is active), choose between standard Ref2VA audio conditioning (`reference`) or encoding the input audio directly into the initial AV audio latent (`driven`) with adjustable retention (`Audio Driven Str`).
-- **All-in-One Pipeline**: Combines Ref2VA reference encoding, per-window conditioning (`Global Prompt` + `Window #1..N`), 1st-pass sampling, optional 2nd-pass latent upscaling (`MiniMaxH3LatentUpscaleWithModel`), video/audio VAE decoding, and optional `VideoDeflicker` into a single node (`ComfyUIH3ContextChain`).
-- **Pass-1 Audio Isolation & Safety**: Decodes audio from the 1st-pass audio latent and sanitizes non-finite (`NaN`/`Inf`) samples before output to prevent downstream AAC encoding failures.
-- **Interactive Timeline & `SAMPLER & UPSCALE` Panel**: Visualizes window ranges and overlap zones on a resizable timeline, offers a one-click **`Fit Win`** button to eliminate last-window pullback without changing duration, and provides a collapsible `SAMPLER & UPSCALE` card with 32-bit seed generation and auto-randomize toggle.
-
----
-
-## Installation
-
-1. Place `ComfyUI-H3-Context-Chain` inside `ComfyUI/custom_nodes/`.
-2. Restart ComfyUI and hard-refresh the browser (`Ctrl + F5`).
-3. Add **`ComfyUI-H3-Context-Chain`** from the node search menu.
+* **Sequential Chained Context Windows (`chained-ccw`)**: Generates each window to completion and locks the overlapping boundary (`anchor_strength` / `audio_anchor_strength`) for the next window instead of averaging noisy overlap predictions—eliminating double-exposure ghosting while keeping VRAM to 1 window.
+* **Independent Pass 2 Splitting (`Up Fuse` / `upscale_fuse_method`)**: Choose the Pass 2 (Latent Upscale) context window mode independently from Pass 1 (`Fuse`). Ideal for **Pass 1 = `none` (single full-length pass, zero seam artifacts) + Pass 2 = `chained-ccw`** to prevent 3D Attention slowdowns and VRAM spillover at upscaled resolutions.
+* **Automatic Pass 2 Window Optimization**: When `Fuse = none` and `Up Fuse` uses a split mode, changing `Dur`, `Up Fuse`, or `Latent Upscale` automatically recalculates `Ctx Len` and `Overlap` to a zero-pullback H3 grid fit anchored to `124/39`.
+* **Audio-Driven Mode (`Audio 1 Mode`)**: Switch `ref_audio_1` between `reference` (Ref2VA conditioning) and `driven` (encodes audio into the initial 40 Hz audio latent with `Audio Driven Str` mask control). Automatically greys out when `ref_audio_1` is unconnected or upstream Bypass/Muted.
+* **v0.2.0 High-Speed & Low-VRAM Engine**:
+  * **Cross-Run CPU LRU Cache**: Reuses Ref2VA VAE latents, CLIP (Qwen3-VL) conditionings, and Driven audio latents across seed/sampler/upscale iterations with zero GPU VRAM retention.
+  * **Early Tensor Release & Single-Stream Decode**: Drops Pass 1 video latents before Pass 2 and decodes video/audio cleanly without carrying unused tensors.
+  * **Driven Audio Fast-Path**: Bypasses `VAEDecodeAudio` completely when `audio_mode = driven` and `audio_driven_strength = 1.0`.
+  * **Adaptive VRAM Cache Flushing & Pre-Resize Video Slicing**: Avoids unnecessary CUDA allocator stalls between windows and trims `ref_video` to the `17k + 5` grid before Lanczos resizing.
+* **Modern Interactive UI (Nodes 1.0 & Nodes 2.0)**: Compact 5-column controls, live overlap timeline, per-window prompt cards with vertical resize handles, collapsible I/O slots (`▾ I/O` / `▸ I/O`) with zero residual top gap, and `Ctrl+C` / `Ctrl+V` safe serialization.
 
 ---
 
 ## Quick Usage Guide
 
-### 1. Wire Required Inputs
-- **`model`**, **`clip`**, **`vae_video`**, **`vae_audio`**: Connect your MiniMax-H3 Ref2VA checkpoints/models and video/audio VAEs.
-- **Optional inputs**: Wire `ref_image_1..9`, `ref_video_1..3`, `ref_video_audio_1..3`, `ref_audio_1..3`, `latent_upscale_model`, `optical_flow_model`, or override inputs (`width_in`, `height_in`, `duration_in`, `ctx_len_in`, `overlap_in`, `prompt_global`, `prompt_1..9`) as needed. Connected dynamic slots auto-grow (`_1` -> `_2` -> ...).
+### 1. Basic All-in-One Setup (`ComfyUI-H3-Context-Chain`)
+1. Connect `model`, `clip`, `vae_video`, and `vae_audio`.
+2. Optionally connect `latent_upscale_model` (for Pass 2 upscale) and `optical_flow_model` (for `VideoDeflicker`). Both stages are skipped cleanly if unconnected or disabled.
+3. Connect reference media (`ref_image_1..9`, `ref_video_1..3`, `ref_audio_1..3`) or external prompt/numeric inputs (`duration_in`, `width_in`, `height_in`, `ctx_len_in`, `overlap_in`, `prompt_global`, `prompt_1..9`). Dynamic slots auto-grow as you connect them.
+4. Set `Dur (s)`, `Width`, `Height`, `Fuse`, and `Up Fuse`, then enter your **Global Prompt** and per-window prompts.
 
-### 2. Set Duration, Resolution & Context Windows
-- Set **`Dur (s)`** (e.g., `15.0`s), **`Width`**, and **`Height`** (multiples of 32).
-- Set **`Ctx Len`** (default `124` frames, `17k + 5` grid) and **`Overlap`** (default `39` frames).
-- If the timeline shows a tail pullback warning and a **`Fit Win`** chip appears, click **`Fit Win`** to snap `Ctx Len` and `Overlap` to a clean window count while keeping your target duration.
+### 2. Recommended `Fuse` + `Up Fuse` Combinations
+* **Up to ~15s (Best Speed & Seam-Free Quality)**: `Fuse = none` + `Up Fuse = chained-ccw` (Pass 1 runs in a single pass with zero seam artifacts; Pass 2 splits high-resolution upscaling across auto-fitted CCW windows to avoid VRAM spillover).
+* **Long Videos (15s–150s) / Multi-Scene Prompts**: `Fuse = chained-ccw` + `Up Fuse = same` (or `pyramid`).
+* **Native Averaging Compatibility**: `Fuse = pyramid` / `overlap-linear` + `FreeNoise = OFF` (recommended for dialogue stability).
 
-### 3. Write Global & Window Prompts
-- Put persistent subject/reference definitions (`Subject 1` / `Picture 1`), background/camera consistency instructions, and baseline audio notes in **`Global Prompt`**.
-- Put per-segment physical actions, posture transitions, and verbatim `<d>...</d>` dialogue in each **`Window #N`** card.
-- Tip for `chained-ccw` / overlapping windows: Describe the continuing posture at the start/end of each window so transitions stay smooth and ghost-free.
+### 3. Audio-Driven Mode (`ref_audio_1`)
+* Connect an audio clip to `ref_audio_1` and open `SAMPLER & UPSCALE`:
+  * **`reference`**: Passes audio to Ref2VA conditioning as a voice/style reference.
+  * **`driven`**: Encodes the audio into the 40 Hz audio latent and locks it via `Audio Driven Str` (`1.00` = exact driven audio + bypasses `VAEDecodeAudio` for faster, lossless output; `0.70–0.90` = allows slight adaptation).
 
-### 4. Audio-Driven Generation (`ref_audio_1`)
-- **`Audio 1 Mode`** and **`Audio Driven Str`** are always visible in the `SAMPLER & UPSCALE` panel and automatically grey out when `ref_audio_1` is disconnected or its upstream audio loader is bypassed/muted.
-- Connect an `AUDIO` source to **`ref_audio_1`** to enable **`Audio 1 Mode`**:
-  - **`reference`** (default): Passes `ref_audio_1` as a standard Ref2VA audio reference (`minimax_refs`).
-  - **`driven`**: Encodes `ref_audio_1` with `vae_audio` and injects it directly into the initial AV audio latent so video generation follows the input audio track (e.g., lip-sync, rhythm, or speech timing).
-- Adjust **`Audio Driven Str`** (`0.00`–`1.00`, default `1.00`) in `driven` mode: `1.00` locks the encoded audio latent across all windows, while lower values allow partial audio denoising/adaptation.
-
-### 5. Configure `SAMPLER & UPSCALE` & Outputs
-- Keep **`Fuse`** on **`chained-ccw`** for sequential non-averaging long-form generation (`Anchor V = 1.00`, `Anchor A = 1.00`, `Audio Fade = 2`, `Win Seed+ = True`).
-- Configure `Sampler` (`res_multistep`), `Scheduler` (`simple`), `Steps` (`8` for 8-step turbo setups), `Seed` (click the shuffle button to toggle auto-randomize vs. fixed; `Shift + click` to roll immediately), `Latent Upscale`, `Tiled Decode`, and `Deflicker` (`1.00` default; automatically skipped if `optical_flow_model` is not connected).
-- Connect **`image`**, **`audio`**, and **`fps`** (`24.0`) directly to your video/audio preview or save nodes.
-
----
-
-## Standalone Patch Node: `ComfyUI-H3-Context-Chain (Standalone)`
-
-This pack also includes **`ComfyUI-H3-Context-Chain (Standalone)`** (`ComfyUIH3ContextChainStandalone`), a drop-in **`MODEL -> MODEL`** patch node that extends ComfyUI's native `MiniMaxH3ContextWindows` with **`chained-ccw`** while letting you freely wire native conditioners, samplers (`KSampler`, `SamplerCustomAdvanced`), LoRAs, and Audio-Driven setups.
-
-- **Drop-in Replacement**: Wire `MODEL` through **`ComfyUI-H3-Context-Chain (Standalone)`** instead of `MiniMaxH3ContextWindows` (do not chain both at the same time).
-- **Mode Selection**: Set `fuse_method` to **`chained-ccw`** for sequential non-averaging windows, **`none`** for pure passthrough (context windows disabled), or switch to native methods (`pyramid`, `overlap-linear`, `flat`, `relative`) with `freenoise` anytime.
-- **Native Compatibility**:
-  - Works with single or `ConditioningCombine`-chained multi-window conditionings (`split_conds_to_windows = True`).
-  - Preserves upstream `denoise_mask` (including Audio-Driven audio latent masks) across windows.
-  - Can be reused on 2nd-pass latent upscale samplers for consistent low-VRAM execution.
-
----
-
-## Included Workflows
-
-Sample workflows are included under `workflows/`:
-
-- **`workflows/ComfyUI-H3-Context-Chain.json`**: Full All-in-One (`ComfyUI-H3-Context-Chain`) workflow with multi-window prompts, reference loaders, 2nd-pass latent upscale, and deflicker.
-- **`workflows/ComfyUI-H3-Context-Chain_Standalone.json`**: Minimal standalone (`ComfyUI-H3-Context-Chain (Standalone)`) workflow wired with native `MiniMaxH3ReferenceToVideo` and `SamplerCustomAdvanced`.
+### 4. Standalone Patch Node (`ComfyUI-H3-Context-Chain (Standalone)`)
+A drop-in **`MODEL -> MODEL`** replacement for ComfyUI's native `MiniMaxH3ContextWindows` (do not chain both at the same time):
+* Select `chained-ccw` for sequential non-averaging windows, `none` for passthrough, or native modes (`pyramid`, `overlap-linear`, `flat`, `relative`).
+* Fully compatible with `KSampler`, `SamplerCustomAdvanced`, `BasicGuider` / `CFGGuider`, `ConditioningCombine` (`split_conds_to_windows = True`), Audio-Driven `denoise_mask`, and 2nd-pass latent upscaling.
 
 ---
 
 ## Technical Architecture
 
-- **H3 Frame, Video Latent & 40Hz Audio Alignment**: MiniMax-H3 operates on a `17k + 5` frame grid at `24 fps` (`video_latent_t` maps to `5k + 2` temporal video latents) and `40 Hz` audio latent tokens. Window slicing and stitching map latent indices to the `17`-frame block grid and corresponding audio latent spans so video and audio stay synchronized across chained windows.
-- **Sequential CCW vs. Native Averaging**: Native `IndexListContextHandler` (`split_conds_to_windows=True`) averages overlapping window predictions across every denoising step, which can produce semi-transparent double-exposure artifacts when pose or motion changes sharply across a window boundary. `chained-ccw` strips any averaging `context_handler`, copies the previous window's committed overlap latent into the head of the next window, applies a `denoise_mask` (`1.0 - anchor_strength`) over the anchored overlap, and commits only newly generated tokens to CPU-resident output tensors (`out_v`, `out_a`).
-- **Audio-Driven Latent Injection**: In `driven` mode, `ref_audio_1` is resampled to `vae_audio`'s sample rate, encoded into `40 Hz` audio latent tokens, and trimmed or edge-padded to match the exact target `audio_t` length instead of being added to `minimax_refs`. A per-window (CCW) or full-sequence (native) `NestedTensor` `denoise_mask` sets the audio mask to `1.0 - audio_driven_strength` while keeping the video mask at `1.0` (outside anchored overlaps), preserving the driven audio latent through both Pass 1 and Pass 2 while guiding video synthesis.
-- **VRAM Bounding & Cache Cleanup**: Keeping full-length accumulated buffers on CPU and freeing per-window GPU tensors (`del ...` + `comfy.model_management.soft_empty_cache()`) after each window keeps GPU memory footprint tied to a single window rather than scaling linearly with total video duration.
-- **2nd-Pass Upscale & Deflicker**: When `enable_latent_upscale` is enabled and `latent_upscale_model` is connected, the video latent is upscaled via `MiniMaxH3LatentUpscaleWithModel`, re-paired with the 1st-pass audio latent, and refined across `upscale_steps` at `upscale_denoise` using the same window mode. After `VAEDecode` (or `VAEDecodeTiled`) and `VAEDecodeAudio`, `VideoDeflicker` runs when enabled and `optical_flow_model` is connected.
+### 1. Native MiniMax-H3 Frame & Latent Parity
+* **Video Grid (`17k + 5` / `5k + 2`)**: Target duration at 24 fps is snapped up to `frame_count = 17k + 5` (`video_latent_t = 5k + 2`), matching ComfyUI's native `MiniMaxH3ContextWindows` and `STATIC_STANDARD` schedule identically on both Python and JS.
+* **40 Hz Audio Latent Sync**: For each video window `[s_lat, e_lat)`, the corresponding audio latent slice `[s_aud, e_aud)` is computed directly from the aligned block boundaries (`round(frame * 40 / 24)`), ensuring frame-accurate A/V lock across windows.
+
+### 2. Sequential Chained Context Windows (`chained-ccw`)
+* Unlike native Context Windows (which evaluate every window at every denoising step and blend overlapping predictions), `chained-ccw` denoises Window `i` completely, copies the overlapping tail into Window `i+1`, and applies a `NestedTensor` `denoise_mask` (`1.0 - anchor_strength` for video, `1.0 - audio_anchor_strength` for audio).
+* Audio boundaries are blended using `float32` linear crossfade (`audio_crossfade` tokens) before casting back to the latent dtype (`bfloat16`/`float16`), preventing precision loss or clicks at seams.
+* The Standalone node implements this via ComfyUI's `WrappersMP.OUTER_SAMPLE` hook with full `**kwargs` / `latent_shapes` updating and `comfy.utils.pack_latents` / `unpack_latents` support (including full-shape `denoise_mask` broadcasting prior to packing).
+
+### 3. Independent Pass 2 Splitting (`upscale_fuse_method`) & Auto-Fit
+* `upscale_fuse_method` is appended at the end of `INPUT_TYPES["required"]` (default `"same"`) to preserve widget serialization compatibility with v0.1.x workflows.
+* In Pass 2, `MiniMaxH3LatentUpscaleWithModel` upscales only the video latent (`p1_v`), which is then device-aligned with the preserved Pass 1 audio latent (`p1_a_cpu`) before `NestedTensor` construction—preventing `cuda:0` vs `cpu` device mismatch crashes in `pack_latents()`.
+* When `Fuse = none` and `Up Fuse` is a split mode, `_run_native_cw_pass` automatically guards `split_conds_to_windows = len(conditioning) > 1` so a single Pass 1 conditioning cleanly broadcasts to all Pass 2 windows.
+* On the frontend, `autoFitPass2WindowIfNeeded()` anchors its search to the standard `124/39` baseline to compute a zero-pullback H3 grid fit without drifting across repeated duration or mode changes.
+
+### 4. v0.2.0 Performance & Memory Optimizations
+* **Cross-Run CPU LRU Cache (`_H3CC_COND_CACHE`, `_H3CC_DRIVEN_AUDIO_CACHE`)**:
+  * Content-addressed using a fast `blake2b` fingerprint (`_fingerprint_tensor`: shape, dtype, 64 strided samples + tail element, `<0.2 ms`) combined with object IDs (`clip`, `vae_video`, `vae_audio`), resolution/frame constraints, and resolved window prompts.
+  * Cached entries are recursively detached and moved to CPU (`_move_structure_to_cpu`, max 2 entries per cache) so GPU VRAM is never pinned between runs. Changing seed, steps, sampler, or upscale settings hits the cache and skips CLIP (Qwen3-VL) and Ref2VA VAE encoding completely.
+* **Early Tensor Lifecycle Release**:
+  * Immediately after Pass 1, `p1_a` is extracted to CPU and `pass1_latent` / initial `latent` are deleted.
+  * After `MiniMaxH3LatentUpscaleWithModel`, `p1_v` is deleted; after Pass 2 sampling, `pass2_latent` and `combined_cond` are released.
+  * `VAEDecode` / `VAEDecodeTiled` receives only the video tensor, and `VAEDecodeAudio` receives only `p1_a_cpu` (never carrying unused tensors or Pass 2 corrupted audio).
+* **Adaptive CUDA Cache Flushing (`_maybe_soft_empty_cache`)**:
+  * Between CCW windows, `soft_empty_cache()` is only triggered when free VRAM drops below `2.5 GB`, avoiding repeated CUDA allocator re-allocation stalls on spacious GPUs while still forcing a flush at major phase boundaries (Pass 1 → Pass 2 → VAE Decode).
+* **Pre-Resize `ref_video` Slicing**: Reference videos are truncated to `min(N, frame_count)` and snapped to `17k + 5` *before* Lanczos resizing, avoiding wasted CPU/RAM work on discarded tail frames.
+* **Driven Audio Decode Bypass**: When `audio_mode = driven` and `audio_driven_strength >= 0.999`, the original `ref_audio_1` waveform is trimmed/padded to the exact aligned duration and sanitized (`nan_to_num` + `clamp(-1, 1)`), bypassing Audio VAE loading and decoding entirely.
+* **Frontend DOM & Polling Optimization (`web/h3_context_chain.js`)**:
+  * Polling interval relaxed from `200 ms` to `500 ms`, immediately paused when `document.hidden` is true or `!isLiveGraphNode(node)`.
+  * Nodes 2.0 I/O slot collapse runs DOM queries only when the node card mounts or loses collapse markers, uses `0px` layout collapsing (never `display: none`, preserving wire links across workflow tab switches), and caches spin button references to eliminate per-tick `querySelectorAll()`.
+  * Sanitizes `aux_id` / `cnr_id` / `ver` `null` properties on `onNodeCreated` / `onConfigure` / `onSerialize` to prevent ComfyUI `Ctrl+C` Zod validation errors.
 
 ---
 
-## Acknowledgements
+## Included Workflows
 
-This custom node was created with **Gemini**.
+* `workflows/ComfyUI-H3-Context-Chain.json` — All-in-One workflow example.
+* `workflows/ComfyUI-H3-Context-Chain_Standalone.json` — Standalone `MODEL -> MODEL` patch workflow example using native ComfyUI nodes.
 
 ---
+
+## Installation
+
+### Option 1: Comfy CLI / Comfy Registry
+```bash
+comfy node registry-install comfyui-h3-context-chain
+```
+
+### Option 2: Git Clone (Manual)
+```bash
+cd ComfyUI/custom_nodes
+git clone https://github.com/javawock7618/ComfyUI-H3-Context-Chain.git
+```
+
+Restart ComfyUI and perform a hard refresh (`Ctrl + F5`) in your browser.
+
+---
+
+## Note
+
+This custom node pack was created with **Gemini**.
 
 ## License
 
-This project is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) and [README.ja.md](README.ja.md) for the Japanese documentation.
+GNU General Public License v3.0 (GPL-3.0) — see [LICENSE](LICENSE).

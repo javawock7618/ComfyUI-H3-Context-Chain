@@ -1,97 +1,118 @@
 # ComfyUI-H3-Context-Chain
 
-ComfyUI で **MiniMax-H3（Ref2VA）** を使って **15秒以上の長尺動画** を生成するためのオールインワンカスタムノードです。**Chained Context Windows（CCW）** による逐次ウィンドウ生成・**Audio-Driven** 生成・サンプラー・2パス目 Latent Upscale・VAE/音声デコード・VideoDeflicker を 1 ノードに統合し、オーバーラップ平均化による残像（二重露光）や長尺時の VRAM 逼迫を抑えます。
+**Language:** [English](README.md) | **日本語 (Japanese)**
+
+MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノードパックです。**逐次連結型コンテキストウィンドウ（`chained-ccw`）**、**Pass 2（Latent Upscale）独立分割（`Up Fuse`）**、**Audio-Driven（音声駆動）生成**、**実行跨ぎ CPU LRU キャッシュによる高速化**、および **Nodes 1.0 / Nodes 2.0（Frontend 1.61+）完全対応 UI** を備えています。
+
+以下の 2 ノードを同梱しています：
+1. **`ComfyUI-H3-Context-Chain`**（`ComfyUIH3ContextChain`）：Ref2VA コンディショニング、インタラクティブ・タイムライン、内蔵サンプラー、Pass 2 Latent Upscale（1パス目クリーン音声保護付き）、VAE デコード、VideoDeflicker までを 1 ノードで完結するオールインワン版。
+2. **`ComfyUI-H3-Context-Chain (Standalone)`**（`ComfyUIH3ContextChainStandalone`）：ComfyUI 標準の `MiniMaxH3ContextWindows` とそのまま差し替えて使える `MODEL → MODEL` パッチ版。
 
 ---
 
 ## 主な特徴
 
-- **Chained Context Windows（`chained-ccw`）**：オーバーラップ区間の予測を毎ステップ平均化するのではなく、時間順に 1 ウィンドウずつデノイズして引き継ぎます。動きや姿勢が変わる境界での二重露光（残像）を防ぎつつ、ピーク VRAM を概ね 1 ウィンドウ分に抑えます。
-- **単一パスモード（`none` / コンテキストチェーンなし）**：`Fuse` を **`none`** にするとウィンドウ分割を無効化し、`Global Prompt` ＋ `Window #1` のみでフル尺を一括生成します。Ref2VA・Audio-Driven・2パス目アップスケール・Deflicker はそのまま活かせます。
-- **ネイティブ Context Windows 切替にも対応**：従来の `IndexListContextHandler`（`pyramid` / `overlap-linear` / `flat` / `relative`）や `freenoise` の ON/OFF にも切り替えられるため、挙動比較が可能です。
-- **Audio-Driven モード（`Audio 1 Mode`: `reference` / `driven`）**：`ref_audio_1` が接続され（上流ノードが有効な状態）、従来の Ref2VA 参照音声コンディショニング（`reference`）か、入力音声を直接 AV の音声 Latent にエンコードして映像を駆動する **`driven`** モードかを切り替えられます（強度調整 `Audio Driven Str` 対応）。
-- **オールインワンパイプライン（`ComfyUIH3ContextChain`）**：Ref2VA 参照エンコード、ウィンドウ別 Conditioning（`Global Prompt` ＋ `Window #1..N`）、1パス目サンプリング、2パス目 Latent Upscale（`MiniMaxH3LatentUpscaleWithModel`）、映像/音声 VAE デコード、任意での `VideoDeflicker` までを 1 ノードで完結します。
-- **1パス目音声の保護とサニタイズ**：音声は 1パス目のクリーンな音声 Latent からデコードし、`NaN`/`Inf` をサニタイズしてから出力するため、2パス目や後段エンコードでの音声破綻を防ぎます。
-- **タイムライン可視化・`Fit Win`・`SAMPLER & UPSCALE` パネル**：各ウィンドウの時間帯とオーバーラップ区間をタイムラインに表示し、末尾の引き戻しがあるときは **`Fit Win`** ボタン 1 つで尺を変えずに `Ctx Len` / `Overlap` を最適化できます。`SAMPLER & UPSCALE` カードは `Compact` / `Expand` 折りたたみ、32-bit シード生成、自動ランダム/固定切替に対応しています。
+* **逐次連結型コンテキストウィンドウ（`chained-ccw`）**：標準の重なり平均化を行わず、ウィンドウ 1 を最後まで描き切ってから重複部分をロック（`anchor_strength` / `audio_anchor_strength`）して次ウィンドウへ引き継ぎます。二重像・残像を防ぎつつ 1 ウィンドウ分の VRAM で長尺生成が可能です。
+* **Pass 2 独立分割（`Up Fuse` / `upscale_fuse_method`）**：Pass 1（`Fuse`）と Pass 2（Latent Upscale）の分割方式を個別に指定できます。**Pass 1 = `none`（単一パス・繋ぎ目ゼロ）＋ Pass 2 = `chained-ccw`** の構成により、高解像度アップスケール時の 3D Attention 計算量増大と VRAM 溢れ（共有メモリへのスワップ）を防ぎます。
+* **Pass 2 ウィンドウ自動最適化**：`Fuse = none` かつ `Up Fuse` が分割モードのとき、`Dur`・`Up Fuse`・`Latent Upscale` を切り替えると、基準値 `124/39` を起点に末尾引き戻しゼロの最適な `Ctx Len` / `Overlap` へ自動再計算・適用します。
+* **Audio-Driven モード（`Audio 1 Mode`）**：`ref_audio_1` の扱いを `reference`（Ref2VA 参照）と `driven`（40 Hz 音声 Latent へ直接エンコード＋`Audio Driven Str` マスク制御）で切り替え可能。未接続・上流 Bypass / Mute 時は自動でグレーアウトします。
+* **v0.2.0 高速化・VRAM 効率化エンジン**：
+  * **実行跨ぎ CPU LRU キャッシュ**：プロンプトや参照素材が同じなら、シードやステップ数・Upscale 設定を変えた再実行時に Ref2VA VAE エンコードと CLIP（Qwen3-VL）推論を完全スキップ（GPU VRAM 占有ゼロ）。
+  * **不要テンソルの早期解放＆単体デコード**：Pass 1 終了直後に映像 Latent を解放して Pass 2 のピーク VRAM を抑制し、`VAEDecode` / `VAEDecodeAudio` には必要な単体テンソルのみを渡します。
+  * **Driven 音声デコード省略高速パス**：`audio_mode = driven` かつ `audio_driven_strength = 1.0` のとき、`VAEDecodeAudio` をバイパスして元音声を無劣化・高速出力します。
+  * **適応型 VRAM キャッシュ解放＆リサイズ前動画スライス**：不要な CUDA アロケータ解放待ちを削減し、`ref_video` は Lanczos リサイズ前に `17k + 5` 格子へ切り詰めます。
+* **モダン UI（Nodes 1.0 / Nodes 2.0 完全対応）**：5 列コンパクトパラメータ、重なり可視化タイムライン、個別リサイズ可能なウィンドウ別プロンプト欄、余白ゼロ＆ワイヤー保護対応の I/O 折りたたみ（`▾ I/O` / `▸ I/O`）、`Ctrl+C` / `Ctrl+V` 複製保護を備えています。
 
 ---
 
-## インストール方法
+## 使い方ガイド
 
-1. `ComfyUI-H3-Context-Chain` フォルダを `ComfyUI/custom_nodes/` に配置してください。
-2. ComfyUI を再起動し、ブラウザで強制リロード（`Ctrl + F5`）を実行します。
-3. ノード検索メニューから **`ComfyUI-H3-Context-Chain`** を追加してください。
+### 1. 基本構成（AIO 版：`ComfyUI-H3-Context-Chain`）
+1. `model`・`clip`・`vae_video`・`vae_audio` を接続します。
+2. 必要に応じて `latent_upscale_model`（Pass 2 アップスケール用）と `optical_flow_model`（`VideoDeflicker` 用）を接続します（未接続または OFF 時は安全にスキップ）。
+3. 参照素材（`ref_image_1..9` / `ref_video_1..3` / `ref_audio_1..3`）や外部入力（`duration_in` / `width_in` / `height_in` / `ctx_len_in` / `overlap_in` / `prompt_global` / `prompt_1..9`）を接続します（動的スロットは接続に応じて自動増殖）。
+4. `Dur (s)`・`Width`・`Height`・`Fuse`・`Up Fuse` を設定し、**Global Prompt** および各ウィンドウのプロンプトを入力して実行します。
 
----
+### 2. おすすめの `Fuse` ＋ `Up Fuse` 組み合わせ
+* **15 秒前後まで（高画質・高速・残像ゼロ）**：`Fuse = none` ＋ `Up Fuse = chained-ccw`（Pass 1 は分割なしで一括生成し、負荷の重い高解像度 Pass 2 のみ自動最適化された CCW ウィンドウで分割処理）。
+* **15 秒以上の長尺・シーン切替あり**：`Fuse = chained-ccw` ＋ `Up Fuse = same`（または `pyramid`）。
+* **ネイティブ平均化を使う場合**：`Fuse = pyramid` / `overlap-linear` ＋ `FreeNoise = OFF`（日本語セリフ等の安定性向上）。
 
-## 使い方
+### 3. Audio-Driven モード（`ref_audio_1`）
+* `ref_audio_1` に音声を接続すると `SAMPLER & UPSCALE` 内の項目が有効化されます：
+  * **`reference`**：声質や雰囲気の参照として Ref2VA コンディショニングへ渡します。
+  * **`driven`**：音声を 40 Hz 音声 Latent にエンコードして初期 Latent に配置し、`Audio Driven Str` で保持強度を制御します（`1.00` = 元音声を完全保持＋`VAEDecodeAudio` をバイパスして高速・無劣化出力、`0.70〜0.90` = 映像に合わせた軽い馴染ませ）。
 
-### 1. モデル・VAE・各種入力の接続
-- **`model`**, **`clip`**, **`vae_video`**, **`vae_audio`**：MiniMax-H3 Ref2VA モデルと Video VAE / Audio VAE を接続します。
-- **任意入力**：必要に応じて `ref_image_1..9`、`ref_video_1..3`、`ref_video_audio_1..3`、`ref_audio_1..3`、`latent_upscale_model`、`optical_flow_model`、または外部上書き入力（`width_in`、`height_in`、`duration_in`、`ctx_len_in`、`overlap_in`、`prompt_global`、`prompt_1..9`）を接続します。接続に応じて動的スロット（`_1` -> `_2` -> ...）が自動拡張されます。
-
-### 2. 尺・解像度・Context Window の設定
-- **`Dur (s)`**（例：`15.0` 秒）、**`Width`**、**`Height`**（32 の倍数）を設定します。
-- **`Ctx Len`**（既定 `124` フレーム、`17k + 5` グリッド）と **`Overlap`**（既定 `39` フレーム）を設定します。
-- 末尾ウィンドウの引き戻しが出て **`Fit Win`** ボタンが表示された場合は、クリックするだけで目標尺を維持したまま割り切れる `Ctx Len` / `Overlap` に調整できます。
-
-### 3. Global Prompt と Window #N Prompt の記述
-- **`Global Prompt`**：全編共通の被写体定義（`Subject 1` / `Picture 1` など）、背景・カメラ固定の方針、ベース環境音などを記述します。
-- **`Window #N`**：各時間帯の具体的な動作、姿勢の変化、発話セリフ（`<d>...</d>`）を記述します。
-- ウィンドウ境界での残像を抑えるため、前後のウィンドウで姿勢や動きのつながりが自然になるように記述するのが効果的です。
-
-### 4. Audio-Driven 生成（`ref_audio_1`）
-- `SAMPLER & UPSCALE` パネル内に **`Audio 1 Mode`** と **`Audio Driven Str`** が常時表示されます。`ref_audio_1` が未接続、または上流の Audio Loader が Bypass / Mute のときは自動でグレーアウトされ操作無効になります。
-- `ref_audio_1` に有効な `AUDIO` を接続すると **`Audio 1 Mode`** が操作可能になります：
-  - **`reference`**（既定）：従来どおり Ref2VA の参照音声（`minimax_refs`）として使用します。
-  - **`driven`**：`ref_audio_1` を `vae_audio` でエンコードし、初期 AV Latent の音声側として直接使用します。入力音声に合わせたリップシンクやリズム・発話タイミングでの映像生成が可能です。
-- `driven` 選択時は **`Audio Driven Str`**（`0.00`〜`1.00`、既定 `1.00`）も有効になります。`1.00` で入力音声 Latent を全ウィンドウで完全ロックし、下げると一部デノイズを許容して馴染ませられます。
-
-### 5. `SAMPLER & UPSCALE` の設定と出力の接続
-- **`Fuse`** は **`chained-ccw`**（既定）のままにすると、平均化なしの逐次生成で動作します（`Anchor V = 1.00`、`Anchor A = 1.00`、`Audio Fade = 2`、`Win Seed+ = True`）。
-- `Sampler`（`res_multistep`）、`Scheduler`（`simple`）、`Steps`（8-step Turbo 構成なら `8`）、`Seed`（シャッフルアイコンのクリックで実行ごと自動ランダム/固定を切替、`Shift + クリック` で即座に再抽選）、`Latent Upscale`、`Tiled Decode`、`Deflicker`（既定 `1.00`、`optical_flow_model` 未接続時は自動スキップ）を調整します。
-- 出力の **`image`**、**`audio`**、**`fps`**（`24.0`）をそのままプレビューや動画保存ノードへ接続してください。
-
----
-
-## スタンドアロン版ノード：`ComfyUI-H3-Context-Chain (Standalone)`
-
-本パックには、AIO 版に加えて **`MODEL → MODEL`** のパッチノード **`ComfyUI-H3-Context-Chain (Standalone)`**（`ComfyUIH3ContextChainStandalone`）も同梱しています。ComfyUI 標準の `MiniMaxH3ContextWindows` に **`chained-ccw`** を追加した上位互換ノードとして動作し、ネイティブのコンディショナー、サンプラー（`KSampler` / `SamplerCustomAdvanced`）、LoRA、Audio-Driven 構成などを自由に組み合わせられます。
-
-- **入れ替え利用**：既存ワークフローの `MiniMaxH3ContextWindows` の代わりに `MODEL` 経路へ挟むだけで動作します（二重分割を防ぐため標準の `MiniMaxH3ContextWindows` とは併用しないでください）。
-- **方式切替**：`fuse_method` を **`chained-ccw`** にすると平均化なしの逐次ウィンドウ生成、**`none`** にするとパッチを外した素通し（パススルー）、それ以外（`pyramid` / `overlap-linear` / `flat` / `relative`）を選ぶとネイティブ Context Windows 方式で動作します。
-- **ネイティブ構成との親和性**：
-  - 単一プロンプトのほか、`ConditioningCombine` でまとめた複数コンディショニングのウィンドウ別割り当て（`split_conds_to_windows = True`）に対応。
-  - 上流から渡された `denoise_mask`（Audio-Driven の音声マスク等）を各ウィンドウへ引き継ぎ可能。
-  - 2パス目の Latent Upscale サンプラーにも同じパッチ済み `MODEL` をそのまま流用できます。
-
----
-
-## 同梱ワークフロー
-
-`workflows/` フォルダにサンプルワークフローを同梱しています：
-
-- **`workflows/ComfyUI-H3-Context-Chain.json`**：AIO 版（`ComfyUI-H3-Context-Chain`）のフル構成ワークフロー（ウィンドウ別プロンプト、各種リファレンス入力、2パス目 Latent Upscale、Deflicker 対応）。
-- **`workflows/ComfyUI-H3-Context-Chain_Standalone.json`**：スタンドアロン版（`ComfyUI-H3-Context-Chain (Standalone)`）のシンプル構成ワークフロー（標準 `MiniMaxH3ReferenceToVideo` ＋ `SamplerCustomAdvanced`）。
+### 4. スタンドアロン版（`ComfyUI-H3-Context-Chain (Standalone)`）
+標準の `MiniMaxH3ContextWindows` の代わりに `MODEL` 経路へ挟むだけの **`MODEL → MODEL`** パッチノードです（標準ノードと同時併用はしないでください）：
+* `fuse_method` で `chained-ccw` / `none`（パススルー）/ ネイティブ方式（`pyramid` / `overlap-linear` / `flat` / `relative`）を自由に切り替え可能。
+* `KSampler` / `SamplerCustomAdvanced` / `BasicGuider` / `CFGGuider` / `ConditioningCombine`（`split_conds_to_windows = True`）/ Audio-Driven の `denoise_mask` / 2パス目 Latent Upscale とそのまま組み合わせて動作します。
 
 ---
 
 ## 技術解説
 
-- **H3 フレーム格子・映像 Latent・40Hz 音声 Latent の同期**：MiniMax-H3 は `24 fps` で `17k + 5` フレーム格子（映像時間 Latent は `video_latent_t` により `5k + 2`）と `40 Hz` の音声 Latent トークンを扱います。各ウィンドウの Latent 範囲から `17` フレーム単位のブロックと対応する音声 Latent 範囲を算出し、動画と音声の位相を合わせて切り出し・連結します。
-- **逐次 CCW とネイティブ平均化の違い**：ComfyUI 標準の `IndexListContextHandler`（`split_conds_to_windows=True`）は、オーバーラップ区間で前後ウィンドウの予測を毎ステップ平均化するため、動きや姿勢が大きく変わる境界で二重露光のような残像が出やすくなります。`chained-ccw` では平均化用の `context_handler` を外し、前ウィンドウで確定したオーバーラップ領域を次ウィンドウの先頭にコピーしたうえで `denoise_mask`（`1.0 - anchor_strength`）で固定し、新規生成部分のみを CPU 上の出力バッファ（`out_v`, `out_a`）へ順次コミットします。
-- **Audio-Driven Latent 注入**：`driven` モードでは、`ref_audio_1` を `minimax_refs` へは登録せず、`vae_audio` のサンプルレートに合わせてリサンプリング・エンコードし、ターゲット尺の `40 Hz` 音声 Latent 長（`audio_t`）に合わせてトリムまたは末尾パディングして初期 AV Latent に配置します。CCW・ネイティブ Context Windows ともに `NestedTensor` 形式の `denoise_mask` を生成し、映像側のマスクは `1.0`（オーバーラップ固定区間を除く）のまま音声側のマスクを `1.0 - audio_driven_strength` に設定することで、1パス目・2パス目を通して入力音声を保持しながら映像を同期生成します。
-- **VRAM 抑制とキャッシュ解放**：フル尺の出力バッファを CPU 側に保持し、ウィンドウごとに中間 GPU テンソルを解放（`del` および `comfy.model_management.soft_empty_cache()`）することで、動画長が 15 秒・20 秒と伸びても GPU メモリ使用量が 1 ウィンドウ分に収まりやすくなります。
-- **2パス目 Latent Upscale と VideoDeflicker**：`enable_latent_upscale` が有効で `latent_upscale_model` が接続されている場合、1パス目の映像 Latent を `MiniMaxH3LatentUpscaleWithModel` でアップスケールし、1パス目の音声 Latent と再結合したうえで `upscale_steps` / `upscale_denoise` で 2パス目を実行します。その後、`VAEDecode`（または `VAEDecodeTiled`）と `VAEDecodeAudio` を行い、`enable_deflicker` 有効かつ `optical_flow_model` 接続時に `VideoDeflicker` を適用します。
+### 1. MiniMax-H3 ネイティブ仕様との完全整合（`17k + 5` / `40 Hz`）
+* **フレーム＆Latent 格子**：24 fps の指定秒数を `frame_count = 17k + 5`（`video_latent_t = 5k + 2`）へ切り上げ、ComfyUI ネイティブの `MiniMaxH3ContextWindows`（`STATIC_STANDARD` スケジュール・末尾引き戻し含む）と Python / JS 双方で完全一致させています。
+* **40 Hz 音声 Latent 同期**：各映像ウィンドウ `[s_lat, e_lat)` に対応する音声 Latent スライス `[s_aud, e_aud)` をブロック境界フレームから `round(frame * 40 / 24)` で算出し、長尺でも音ズレを防ぎます。
+
+### 2. 逐次連結型コンテキストウィンドウ（`chained-ccw`）
+* ネイティブ方式のように全ステップで全ウィンドウを平均化せず、ウィンドウ `i` を最終ステップまで生成してから重複末尾をウィンドウ `i+1` の先頭へ転写し、`NestedTensor` の `denoise_mask`（映像 `1.0 - anchor_strength`、音声 `1.0 - audio_anchor_strength`）でロックします。
+* 音声境界のクロスフェード（`audio_crossfade` トークン）は `float32` で線形補間してから元の `dtype`（`bfloat16` / `float16`）へ戻すことで、精度劣化やノイズを防止しています。
+* スタンドアロン版は `WrappersMP.OUTER_SAMPLE` ラッパーとして実装し、最新 `comfy/samplers.py` の `**kwargs`（`latent_shapes` のウィンドウ形状更新）および `comfy.utils.pack_latents` / `unpack_latents`（パック前の `denoise_mask` フル形状ブロードキャスト含む）に完全対応しています。
+
+### 3. Pass 2 独立分割（`upscale_fuse_method`）と自動フィット
+* 既存 v0.1.x ワークフローのウィジェット順互換性を保つため、`upscale_fuse_method` は `INPUT_TYPES["required"]` 末尾（デフォルト `"same"`）に配置しています。
+* Pass 2 では `MiniMaxH3LatentUpscaleWithModel` で映像 Latent（`p1_v`）のみを拡大し、CPU 退避していた 1 パス目音声 Latent（`p1_a_cpu`）を拡大後映像と同一デバイスへ揃えてから `NestedTensor` を構築します（`cuda:0` / `cpu` 不一致による `pack_latents()` クラッシュを防止）。
+* `Fuse = none` で Pass 1 コンディショニングが 1 本の状態で Pass 2 にネイティブ CW を選んだ場合でも、`_run_native_cw_pass` 側で `split_conds_to_windows = len(conditioning) > 1` とガードし、全 Pass 2 ウィンドウへ安全に適用します。
+* フロントエンドの `autoFitPass2WindowIfNeeded()` は毎回標準の `124/39` を基準に探索するため、`Dur` や `Up Fuse` を繰り返し切り替えてもウィンドウ値がドリフトしません。
+
+### 4. v0.2.0 高速化・省メモリ設計
+* **実行跨ぎ CPU LRU キャッシュ（`_H3CC_COND_CACHE` / `_H3CC_DRIVEN_AUDIO_CACHE`）**：
+  * 参照画像・参照動画・音声の高速フィンガープリント（`_fingerprint_tensor`：形状・dtype・64 点ストライドサンプル＋末尾要素を `blake2b` ハッシュ、処理時間 0.2 ms 未満）とモデル ID・解像度・プロンプト群をキーに、直近 2 件を CPU メモリ上にキャッシュします（GPU VRAM 占有ゼロ）。
+  * シードガチャやステップ数・サンプラー・Upscale 設定のみを変更した再実行では CLIP（Qwen3-VL）と Ref2VA の VAE エンコードを丸ごとスキップし、1 回あたり約 10〜35 秒の短縮が見込めます。
+* **不要テンソルの早期解放と単体デコード**：
+  * Pass 1 終了直後に音声 Latent（`p1_a_cpu`）だけを切り出して `pass1_latent` / 初期 `latent` を即 `del`。Latent Upscale 後に `p1_v` を、Pass 2 完了後に `pass2_latent`・`combined_cond` を即解放します。
+  * `VAEDecode` / `VAEDecodeTiled` には映像単体、`VAEDecodeAudio` には `p1_a_cpu` 単体のみを渡すことでピーク VRAM と共有メモリへのスワップを抑制します。
+* **適応型 CUDA キャッシュ解放（`_maybe_soft_empty_cache`）**：
+  * CCW ウィンドウ間では空き VRAM が `2.5 GB` 未満のときだけ `soft_empty_cache()` を呼び、余裕がある GPU での不要な再割り当てオーバーヘッドを回避します（Pass 1 → Pass 2 → Decode のフェーズ境界では確実にフラッシュ）。
+* **`ref_video` のリサイズ前スライス**：参照動画を Lanczos リサイズする**前**に `min(N, frame_count)` および `17k + 5` 格子へ切り詰めることで、破棄フレーム分のリサイズ計算と RAM を削減します。
+* **Driven 音声デコード高速パス**：`audio_mode = driven` かつ `audio_driven_strength >= 0.999` のとき、元音声 `ref_audio_1` をアライン済み尺へトリム／パディング＆サニタイズ（`nan_to_num` + `clamp(-1, 1)`）してそのまま返し、`VAEDecodeAudio` のロード・デコード時間を省略します。
+* **フロントエンド軽量化＆保護（`web/h3_context_chain.js`）**：
+  * ポーリング間隔を `200 ms → 500 ms` へ緩和し、`document.hidden` 時およびグラフ未所属ノード時は即スキップ。
+  * Nodes 2.0 の I/O 折りたたみはカード要素の変化・未適用検知時のみ実行し、`display: none` を使わない 0px レイアウト折り畳みでタブ切替時のワイヤー切断を防止。スピンボタン参照のキャッシュ化により毎周期の `querySelectorAll()` を廃止しています。
+  * `node.properties` 内の `aux_id` / `cnr_id` / `ver` が `null` の場合は自動削除し、`Ctrl+C` 複製時の Zod スキーマ検証エラーを防止しています。
+
+---
+
+## 同梱ワークフロー
+
+* `workflows/ComfyUI-H3-Context-Chain.json`：オールインワン版サンプルワークフロー
+* `workflows/ComfyUI-H3-Context-Chain_Standalone.json`：スタンドアロン版（ネイティブノード連携）サンプルワークフロー
+
+---
+
+## インストール方法
+
+### 方法 1：Comfy CLI / Comfy Registry
+```bash
+comfy node registry-install comfyui-h3-context-chain
+```
+
+### 方法 2：Git Clone（手動）
+```bash
+cd ComfyUI/custom_nodes
+git clone https://github.com/javawock7618/ComfyUI-H3-Context-Chain.git
+```
+
+導入後、ComfyUI を再起動し、ブラウザを強制リロード（`Ctrl + F5`）してください。
 
 ---
 
 ## 補足
 
-このカスタムノードは **Gemini** を使用して作成しました。
-
----
+このカスタムノードパックは **Gemini** を使用して作成しました。
 
 ## ライセンス
 
-本プロジェクトは **GNU General Public License v3.0（GPL-3.0）** のもとで公開されています。[LICENSE](LICENSE) および英語版ドキュメント [README.md](README.md) を参照してください。
+GNU General Public License v3.0 (GPL-3.0) — 詳細は [LICENSE](LICENSE) をご覧ください。
