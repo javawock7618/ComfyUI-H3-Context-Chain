@@ -1411,6 +1411,10 @@ function injectStylesOnce() {
             background: #f87171;
             box-shadow: 0 0 5px rgba(248, 113, 113, 0.6);
         }
+        .h3cc-status-dot.interrupted {
+            background: #f59e0b;
+            box-shadow: 0 0 5px rgba(245, 158, 11, 0.6);
+        }
         .h3cc-status-text {
             font-size: 10.5px;
             font-weight: 600;
@@ -1445,6 +1449,9 @@ function injectStylesOnce() {
         }
         .h3cc-prog-fill.error {
             background: #ef4444;
+        }
+        .h3cc-prog-fill.interrupted {
+            background: #f59e0b;
         }
         .h3cc-prog-pct {
             min-width: 28px;
@@ -3767,7 +3774,7 @@ function setupContextConditioningUI(node) {
         progPctEl.textContent = `${pct}%`;
 
         statusDot.className = "h3cc-status-dot" + (mode !== "idle" ? ` ${mode}` : "");
-        progFill.className = "h3cc-prog-fill" + (mode === "done" || mode === "error" ? ` ${mode}` : "");
+        progFill.className = "h3cc-prog-fill" + (mode === "done" || mode === "error" || mode === "interrupted" ? ` ${mode}` : "");
 
         if (mode === "running") {
             statusTextEl.style.color = "#7dd3fc";
@@ -3777,6 +3784,8 @@ function setupContextConditioningUI(node) {
             statusTextEl.style.color = "#6ee7b7";
         } else if (mode === "error") {
             statusTextEl.style.color = "#fca5a5";
+        } else if (mode === "interrupted") {
+            statusTextEl.style.color = "#fcd34d";
         } else {
             statusTextEl.style.color = "#94a3b8";
         }
@@ -3891,6 +3900,24 @@ function setupContextConditioningUI(node) {
         setStatusUI("Error", 0, "error");
     };
 
+    const onExecInterrupted = (ev) => {
+        const d = ev?.detail || {};
+        const intId = d.node_id !== undefined ? String(d.node_id) : null;
+        const ownedSamplers = getOwnedSamplerNodeIds();
+        const relevant =
+            isSelfExecuting ||
+            ownSamplerActive ||
+            ranInCurrentQueue ||
+            (intId && (intId === String(node.id) || ownedSamplers.has(intId)));
+        if (!relevant) return;
+        isSelfExecuting = false;
+        ownSamplerActive = false;
+        ranInCurrentQueue = false;
+        ownSamplerFinished = true;
+        setActiveTimelineWindow(-1);
+        setStatusUI("Interrupted", 0, "interrupted");
+    };
+
     if (api && typeof api.addEventListener === "function") {
         api.addEventListener("execution_start", onExecStart);
         api.addEventListener("h3cc_progress", onH3ccProgress);
@@ -3898,6 +3925,7 @@ function setupContextConditioningUI(node) {
         api.addEventListener("progress", onGlobalProgress);
         api.addEventListener("execution_success", onExecSuccess);
         api.addEventListener("execution_error", onExecError);
+        api.addEventListener("execution_interrupted", onExecInterrupted);
     }
 
     const pollTimer = setInterval(() => {
@@ -3926,6 +3954,7 @@ function setupContextConditioningUI(node) {
             api.removeEventListener("progress", onGlobalProgress);
             api.removeEventListener("execution_success", onExecSuccess);
             api.removeEventListener("execution_error", onExecError);
+            api.removeEventListener("execution_interrupted", onExecInterrupted);
         }
         ioCtrl.cleanup();
         if (prevOnRemoved) return prevOnRemoved.apply(this, arguments);

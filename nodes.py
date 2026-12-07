@@ -394,6 +394,13 @@ def _maybe_soft_empty_cache(force: bool = False, min_free_gb: float = 2.5):
     comfy.model_management.soft_empty_cache()
 
 
+def _check_interrupted():
+    """Abort promptly if the user requested an interrupt in ComfyUI."""
+    fn = getattr(comfy.model_management, "throw_exception_if_processing_interrupted", None)
+    if callable(fn):
+        fn()
+
+
 def _trim_or_pad_audio_waveform(audio_dict, target_sec: float):
     """Return a clean, length-aligned AUDIO dict from raw driven input (skips Audio VAE decode)."""
     if not isinstance(audio_dict, dict) or "waveform" not in audio_dict:
@@ -482,6 +489,7 @@ def _run_chained_ccw_pass(
     dev = comfy.model_management.intermediate_device()
 
     for i, (s_lat, e_lat) in enumerate(windows):
+        _check_interrupted()
         s_blk = s_lat // 5
         e_blk = max(0, (e_lat - 2) // 5)
         s_frame = s_blk * 17
@@ -981,6 +989,7 @@ class ComfyUIH3ContextChain:
         num_windows = len(windows)
 
         # 2. Conditioning stage (0% -> 20%)
+        _check_interrupted()
         _send_h3cc_progress(unique_id, "Conditioning...", 0.04, -1, num_windows)
         latent, frame_count = _empty_av_latent(w_px, h_px, aligned_frames)
 
@@ -1072,6 +1081,7 @@ class ComfyUIH3ContextChain:
                 img = kwargs.get(f"ref_image_{idx}")
                 if img is None:
                     continue
+                _check_interrupted()
                 ih = max(1, int(img.shape[1]))
                 iw = max(1, int(img.shape[2]))
                 if ref_image_size == "match":
@@ -1096,6 +1106,7 @@ class ComfyUIH3ContextChain:
                 soundtrack = kwargs.get(f"ref_video_audio_{idx}")
                 if video_frames is None:
                     continue
+                _check_interrupted()
                 # Slice to frame_count & 17k+5 grid BEFORE Lanczos resizing (avoids resizing discarded frames)
                 n_in = min(int(video_frames.shape[0]), int(frame_count))
                 if n_in < 5:
@@ -1139,6 +1150,7 @@ class ComfyUIH3ContextChain:
                 audio = kwargs.get(f"ref_audio_{idx}")
                 if audio is None or (idx == 1 and use_driven_audio):
                     continue
+                _check_interrupted()
                 ref_items.append({"type": "audio"})
                 if vae_audio is not None:
                     audio_latent, ref_audio_t = _encode_ref_audio(vae_audio, audio)
@@ -1151,6 +1163,7 @@ class ComfyUIH3ContextChain:
             combined_cond = []
             prompt_cache = {}
             for i, full_prompt in enumerate(resolved_prompts):
+                _check_interrupted()
                 _send_h3cc_progress(unique_id, f"Conditioning W{i + 1}/{num_windows}", 0.06 + 0.14 * (i / max(1, num_windows)), i, num_windows)
 
                 if full_prompt in prompt_cache:
@@ -1169,6 +1182,7 @@ class ComfyUIH3ContextChain:
             del ref_items, ref_blocks, prompt_cache
 
         # 3. Pass 1 Sampling (20% -> 58%)
+        _check_interrupted()
         sampler = comfy.samplers.sampler_object(sampler_name)
         sigmas_p1 = _calculate_sigmas(model, scheduler, int(steps), 1.0)
         use_ccw = str(fuse_method) == "chained-ccw"
@@ -1241,6 +1255,7 @@ class ComfyUIH3ContextChain:
             logging.info("[H3-Context-Chain] enable_latent_upscale=True but latent_upscale_model is not connected; skipping upscale.")
 
         if do_upscale:
+            _check_interrupted()
             _maybe_soft_empty_cache(force=True)
             _send_h3cc_progress(unique_id, "Upscaling latent...", 0.60, -1, num_windows)
             up_w = max(CANVAS_MULTIPLE, round((w_px * float(upscale_scale)) / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
@@ -1263,6 +1278,7 @@ class ComfyUIH3ContextChain:
             else:
                 up_av_latent = {"samples": up_v_tensor}
 
+            _check_interrupted()
             sigmas_p2 = _calculate_sigmas(model, scheduler, int(upscale_steps), float(upscale_denoise))
             if sigmas_p2.numel() > 1:
                 raw_p2_fuse = str(upscale_fuse_method or "same").strip()
@@ -1331,6 +1347,7 @@ class ComfyUIH3ContextChain:
         _maybe_soft_empty_cache(force=True)
 
         # 5. VAE Decoding (80% -> 90%) — pass video-only tensor to VAEDecode
+        _check_interrupted()
         _send_h3cc_progress(unique_id, "VAE decoding...", 0.82, -1, num_windows)
         if bool(enable_tiled_decode):
             (images,) = _call_comfy_node(
@@ -1351,6 +1368,7 @@ class ComfyUIH3ContextChain:
         del video_tensor_for_decode
 
         # Audio decode: fast-path raw driven audio when audio_driven_strength == 1.0 (skips Audio VAE load & decode)
+        _check_interrupted()
         target_audio_sec = aligned_frames / float(FPS)
         if use_driven_audio and float(audio_driven_strength) >= 0.999 and driven_raw_audio is not None:
             audio_out = _trim_or_pad_audio_waveform(driven_raw_audio, target_audio_sec)
@@ -1375,6 +1393,7 @@ class ComfyUIH3ContextChain:
             logging.info("[H3-Context-Chain] enable_deflicker=True but optical_flow_model is not connected; skipping deflicker.")
 
         if do_deflicker:
+            _check_interrupted()
             _send_h3cc_progress(unique_id, "Deflickering...", 0.92, -1, num_windows)
             (images,) = _call_comfy_node(
                 "VideoDeflicker",
@@ -1551,6 +1570,7 @@ def _create_standalone_ccw_outer_sample_wrapper(
 
         try:
             for i, (s_lat, e_lat) in enumerate(windows):
+                _check_interrupted()
                 s_blk = s_lat // 5
                 e_blk = max(0, (e_lat - 2) // 5)
                 s_frame = s_blk * 17
