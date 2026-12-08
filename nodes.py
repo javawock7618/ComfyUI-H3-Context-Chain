@@ -9,10 +9,14 @@ conditionings (Global Prompt + Window[i] Prompt) for use with
 """
 
 from collections import OrderedDict
+import gc
 import hashlib
+import inspect
 import json
 import logging
 import math
+import os
+import tempfile
 import torch
 
 import nodes
@@ -24,9 +28,16 @@ import comfy.audio
 import comfy.context_windows
 
 try:
+    import folder_paths
+except Exception:
+    folder_paths = None
+
+try:
     from server import PromptServer
+    from aiohttp import web as _aiohttp_web
 except Exception:
     PromptServer = None
+    _aiohttp_web = None
 
 
 def _send_h3cc_progress(node_id, stage: str, progress: float, active_window: int = -1, total_windows: int = 0):
@@ -401,6 +412,456 @@ def _check_interrupted():
         fn()
 
 
+def _is_interrupt_exc(exc: BaseException) -> bool:
+    """Return True if exc is ComfyUI's InterruptProcessingException (must never be swallowed)."""
+    int_cls = getattr(comfy.model_management, "InterruptProcessingException", None)
+    if isinstance(int_cls, type) and isinstance(exc, int_cls):
+        return True
+    return type(exc).__name__ == "InterruptProcessingException"
+
+
+def _release_cloned_patcher(patcher, orig_model=None):
+    """Remove temporary cloned ModelPatcher from ComfyUI's current_loaded_models and break
+    circular wrapper/context_handler references without deleting keys (like 'transformer_options')
+    required by ModelPatcher.__del__. Prevents false 'Potential memory leak detected with model MiniMaxH3'."""
+    if patcher is None or patcher is orig_model:
+        return
+    try:
+        loaded = getattr(comfy.model_management, "current_loaded_models", None)
+        if isinstance(loaded, list):
+            for idx in range(len(loaded) - 1, -1, -1):
+                lm = loaded[idx]
+                lm_model = getattr(lm, "model", None)
+                if lm_model is patcher and lm_model is not orig_model:
+                    try:
+                        if hasattr(lm, "model_unload") and callable(lm.model_unload):
+                            lm.model_unload()
+                    except Exception:
+                        pass
+                    try:
+                        loaded.pop(idx)
+                    except Exception:
+                        pass
+    except Exception:
+        pass
+    try:
+        opts = getattr(patcher, "model_options", None)
+        if isinstance(opts, dict):
+            opts.pop("context_handler", None)
+            t_opts = opts.get("transformer_options")
+            if isinstance(t_opts, dict):
+                wrappers = t_opts.get("wrappers")
+                if isinstance(wrappers, dict):
+                    wrappers.clear()
+                callbacks = t_opts.get("callbacks")
+                if isinstance(callbacks, dict):
+                    callbacks.clear()
+        if hasattr(patcher, "wrappers") and isinstance(patcher.wrappers, dict):
+            patcher.wrappers.clear()
+        if hasattr(patcher, "callbacks") and isinstance(patcher.callbacks, dict):
+            patcher.callbacks.clear()
+    except Exception:
+        pass
+
+
+def _reset_step_cache_options(patcher):
+    """Clear per-run step-cache states (e.g., EasyCache / Spectrum / TeaCache) between CCW windows."""
+    if patcher is None:
+        return
+    try:
+        opts = getattr(patcher, "model_options", None)
+        if not isinstance(opts, dict):
+            return
+        t_opts = opts.get("transformer_options")
+        if not isinstance(t_opts, dict):
+            return
+        for k in list(t_opts.keys()):
+            kl = str(k).lower()
+            if any(tok in kl for tok in ("easycache", "spectrum", "teacache", "cache_state", "first_block_cache")):
+                v = t_opts.get(k)
+                if hasattr(v, "reset") and callable(v.reset):
+                    try:
+                        v.reset()
+                    except Exception:
+                        pass
+                elif isinstance(v, dict):
+                    for sk in ("step", "current_step", "prev_input", "prev_output", "residual", "cache", "history", "buffer"):
+                        v.pop(sk, None)
+    except Exception:
+        pass
+
+
+_H3CC_DISK_CACHE_MAX_FILES = 8
+
+
+def _get_disk_cache_dir() -> str:
+    base = None
+    if folder_paths is not None and hasattr(folder_paths, "get_temp_directory"):
+        try:
+            base = folder_paths.get_temp_directory()
+        except Exception:
+            base = None
+    if not base:
+        base = tempfile.gettempdir()
+    d = os.path.join(base, "h3cc_cond_cache")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _make_stable_disk_key(parts) -> str:
+    h = hashlib.sha256()
+    h.update(json.dumps(parts, ensure_ascii=False, sort_keys=True, default=str).encode("utf-8"))
+    return h.hexdigest()[:32]
+
+
+def _disk_cache_get(stable_key: str):
+    try:
+        p = os.path.join(_get_disk_cache_dir(), f"{stable_key}.pt")
+        if not os.path.isfile(p):
+            return None
+        try:
+            os.utime(p, None)
+        except Exception:
+            pass
+        try:
+            data = torch.load(p, map_location="cpu", weights_only=False)
+        except TypeError:
+            data = torch.load(p, map_location="cpu")
+        if isinstance(data, list) and len(data) > 0:
+            return data
+    except Exception as e:
+        logging.warning("[H3-Context-Chain] Disk conditioning cache read failed (%s); recomputing.", e)
+    return None
+
+
+def _disk_cache_put(stable_key: str, cond_cpu):
+    try:
+        d = _get_disk_cache_dir()
+        target = os.path.join(d, f"{stable_key}.pt")
+        tmp_path = f"{target}.tmp.{os.getpid()}"
+        torch.save(cond_cpu, tmp_path)
+        os.replace(tmp_path, target)
+        # Enforce LRU file count cap
+        entries = []
+        for fn in os.listdir(d):
+            if fn.endswith(".pt"):
+                fp = os.path.join(d, fn)
+                try:
+                    entries.append((os.path.getmtime(fp), fp))
+                except Exception:
+                    pass
+        entries.sort(key=lambda x: x[0], reverse=True)
+        for _, old_fp in entries[_H3CC_DISK_CACHE_MAX_FILES:]:
+            try:
+                os.remove(old_fp)
+            except Exception:
+                pass
+    except Exception as e:
+        logging.warning("[H3-Context-Chain] Disk conditioning cache write skipped: %s", e)
+
+
+def _strip_minimax_refs(cond_list):
+    """Return a copy of CONDITIONING with 'minimax_refs' removed (for optional lighter Pass 2)."""
+    out = []
+    for item in cond_list:
+        if isinstance(item, (list, tuple)) and len(item) >= 2 and isinstance(item[1], dict):
+            new_d = {k: v for k, v in item[1].items() if k != "minimax_refs"}
+            out.append([item[0], new_d])
+        else:
+            out.append(item)
+    return out
+
+
+# =========================================================================
+# Optional CodecOPSD Bridge (zero bundled code — dynamic lookup only)
+# =========================================================================
+
+def _find_codecopsd_nodes():
+    """Dynamically locate official ComfyUI-CodecOPSD nodes if installed in user's ComfyUI."""
+    mappings = getattr(nodes, "NODE_CLASS_MAPPINGS", {}) or {}
+    disp = getattr(nodes, "NODE_DISPLAY_NAME_MAPPINGS", {}) or {}
+    cond_key = None
+    lora_key = None
+    for k in mappings.keys():
+        kl = str(k).lower()
+        dl = str(disp.get(k, "")).lower()
+        if "codecopsd" in kl or "codecopsd" in dl:
+            if "lora" in kl or "lora" in dl:
+                lora_key = lora_key or k
+            else:
+                cond_key = cond_key or k
+    return cond_key, lora_key
+
+
+def _get_available_loras():
+    if folder_paths is not None and hasattr(folder_paths, "get_filename_list"):
+        try:
+            loras = list(folder_paths.get_filename_list("loras") or [])
+            # Sort CodecOPSD LoRAs to the top for convenience
+            loras.sort(key=lambda s: (0 if "codecopsd" in str(s).lower() else 1, str(s).lower()))
+            return loras
+        except Exception:
+            pass
+    return []
+
+
+def _extract_input_defaults(cls):
+    """Read input names, defaults, and V3 Autogrow prefixes from INPUT_TYPES() or V3 define_schema()."""
+    defaults = {}
+    all_keys = set()
+    autogrow_prefixes = {}
+    # 1. ComfyUI V3 io.ComfyNode schema
+    try:
+        if hasattr(cls, "define_schema") and callable(cls.define_schema):
+            schema = cls.define_schema()
+            inputs = getattr(schema, "inputs", None) or []
+            for inp in inputs:
+                k = getattr(inp, "id", None) or getattr(inp, "name", None)
+                if not k:
+                    continue
+                all_keys.add(k)
+                if hasattr(inp, "default") and getattr(inp, "default") is not None:
+                    defaults[k] = getattr(inp, "default")
+                tpl = getattr(inp, "template", None)
+                if tpl is not None:
+                    pref = getattr(tpl, "prefix", None)
+                    if isinstance(pref, str) and pref:
+                        autogrow_prefixes[k] = pref
+    except Exception:
+        pass
+    # 2. ComfyUI V1 INPUT_TYPES()
+    try:
+        if hasattr(cls, "INPUT_TYPES") and callable(cls.INPUT_TYPES):
+            spec = cls.INPUT_TYPES()
+            if isinstance(spec, dict):
+                for section in ("required", "optional"):
+                    sec = spec.get(section)
+                    if not isinstance(sec, dict):
+                        continue
+                    for k, v in sec.items():
+                        all_keys.add(k)
+                        if isinstance(v, (list, tuple)) and len(v) >= 1:
+                            if len(v) >= 2 and isinstance(v[1], dict) and "default" in v[1]:
+                                defaults[k] = v[1]["default"]
+                            elif isinstance(v[0], (list, tuple)) and len(v[0]) > 0:
+                                defaults[k] = v[0][0]
+    except Exception:
+        pass
+    return all_keys, defaults, autogrow_prefixes
+
+
+def _invoke_node_flex(node_name: str, candidate_kwargs: dict):
+    """Invoke a third-party ComfyUI node flexibly by matching its V3 schema / INPUT_TYPES / signature."""
+    cls = nodes.NODE_CLASS_MAPPINGS.get(node_name)
+    if cls is None:
+        raise RuntimeError(f"ComfyUI node '{node_name}' is not registered.")
+    all_keys, defaults, _ = _extract_input_defaults(cls)
+
+    if hasattr(cls, "execute") and callable(getattr(cls, "execute")):
+        fn = cls.execute
+        is_v3 = True
+    else:
+        inst = cls()
+        fn = getattr(inst, getattr(cls, "FUNCTION", "execute"))
+        is_v3 = False
+
+    sig_params = set()
+    accepts_varkw = False
+    try:
+        sig = inspect.signature(fn)
+        for pname, p in sig.parameters.items():
+            if p.kind == inspect.Parameter.VAR_KEYWORD:
+                accepts_varkw = True
+            elif pname != "cls" and pname != "self":
+                sig_params.add(pname)
+    except Exception:
+        pass
+
+    # Prefer explicit signature/schema keys; only fall back to varkw when no explicit keys match
+    known_keys = all_keys | sig_params
+    call_kw = {}
+    for k, dv in defaults.items():
+        if accepts_varkw or not sig_params or k in sig_params:
+            call_kw[k] = dv
+    for k, v in candidate_kwargs.items():
+        if v is None:
+            continue
+        if (k in sig_params) or (k in all_keys and (accepts_varkw or not sig_params)):
+            call_kw[k] = v
+        elif not known_keys and accepts_varkw:
+            call_kw[k] = v
+
+    res = fn(**call_kw)
+    if is_v3 and hasattr(res, "args"):
+        return res.args
+    return res
+
+
+def _apply_codecopsd_lora_patch(model, lora_name: str):
+    """Apply official CodecOPSD LoRA node to a model for Pass 1."""
+    _, lora_key = _find_codecopsd_nodes()
+    if not lora_key:
+        raise RuntimeError("Official ComfyUI-CodecOPSD LoRA node is not installed.")
+    lora_sel = str(lora_name or "").strip()
+    if not lora_sel:
+        loras = _get_available_loras()
+        opsd = [x for x in loras if "codecopsd" in str(x).lower()]
+        if opsd:
+            lora_sel = opsd[0]
+        else:
+            raise ValueError("No CodecOPSD LoRA selected or found in models/loras.")
+
+    cands = {
+        "model": model,
+        "lora_name": lora_sel,
+        "lora": lora_sel,
+        "lora_path": lora_sel,
+        "strength": 1.0,
+        "strength_model": 1.0,
+    }
+    res = _invoke_node_flex(lora_key, cands)
+    if isinstance(res, (list, tuple)) and len(res) > 0:
+        return res[0]
+    return res
+
+
+def _encode_window_with_codecopsd(
+    cond_key: str,
+    clip,
+    vae_video,
+    vae_audio,
+    prompt: str,
+    width: int,
+    height: int,
+    frame_count: int,
+    ref_image_size: str,
+    ref_images: list,
+    ref_videos: list,
+    ref_video_audios: list,
+    ref_audios: list,
+):
+    """Invoke official MiniMax H3 Reference to Video with CodecOPSD node for one prompt.
+    Supports both ComfyUI V3 io.Autogrow dict inputs (ref_images={'ref_image_0': ...}) and V1 flat inputs."""
+    cls = nodes.NODE_CLASS_MAPPINGS.get(cond_key)
+    all_keys, _, ag_prefixes = _extract_input_defaults(cls)
+    fn = getattr(cls, "execute", None) if (cls is not None and callable(getattr(cls, "execute", None))) else None
+    sig_names = set()
+    if fn is not None:
+        try:
+            sig_names = set(inspect.signature(fn).parameters.keys())
+        except Exception:
+            sig_names = set()
+    known = all_keys | sig_names
+
+    uses_autogrow_dicts = any(k in known for k in ("ref_images", "ref_videos", "ref_video_audios", "ref_audios"))
+
+    cands = {
+        "clip": clip,
+        "vae": vae_video,
+        "vae_video": vae_video,
+        "video_vae": vae_video,
+        "audio_vae": vae_audio,
+        "vae_audio": vae_audio,
+        "prompt": prompt,
+        "text": prompt,
+        "width": int(width),
+        "height": int(height),
+        "length": int(frame_count),
+        "frame_count": int(frame_count),
+        "num_frames": int(frame_count),
+        "ref_image_size": str(ref_image_size),
+    }
+
+    if uses_autogrow_dicts:
+        # ComfyUI V3 Autogrow expects dicts keyed by f"{prefix}{idx}" (e.g. ref_image_0, ref_video_0, ...)
+        img_pref = ag_prefixes.get("ref_images", "ref_image_")
+        vid_pref = ag_prefixes.get("ref_videos", "ref_video_")
+        vaud_pref = ag_prefixes.get("ref_video_audios", "ref_video_audio_")
+        aud_pref = ag_prefixes.get("ref_audios", "ref_audio_")
+
+        cands["ref_images"] = {f"{img_pref}{i}": img for i, img in enumerate(ref_images)}
+        cands["ref_videos"] = {f"{vid_pref}{i}": vid for i, vid in enumerate(ref_videos)}
+        cands["ref_video_audios"] = {
+            f"{vaud_pref}{i}": va for i, va in enumerate(ref_video_audios) if va is not None
+        }
+        cands["ref_audios"] = {f"{aud_pref}{i}": aud for i, aud in enumerate(ref_audios)}
+    else:
+        zero_based = any(k in known for k in ("ref_image_0", "ref_video_0", "ref_audio_0"))
+        offset = 0 if zero_based else 1
+        for i, img in enumerate(ref_images):
+            cands[f"ref_image_{i + offset}"] = img
+        for i, vid in enumerate(ref_videos):
+            cands[f"ref_video_{i + offset}"] = vid
+        for i, va in enumerate(ref_video_audios):
+            if va is not None:
+                cands[f"ref_video_audio_{i + offset}"] = va
+        for i, aud in enumerate(ref_audios):
+            cands[f"ref_audio_{i + offset}"] = aud
+
+    res = _invoke_node_flex(cond_key, cands)
+    cond_out = res[0] if isinstance(res, (list, tuple)) and len(res) > 0 else res
+
+    # Verify references actually reached the conditioning
+    total_refs = len(ref_images) + len(ref_videos) + len(ref_audios)
+    if total_refs > 0 and isinstance(cond_out, (list, tuple)):
+        has_refs = any(
+            isinstance(item, (list, tuple))
+            and len(item) >= 2
+            and isinstance(item[1], dict)
+            and bool(item[1].get("minimax_refs"))
+            for item in cond_out
+        )
+        if not has_refs:
+            logging.warning(
+                "[H3-Context-Chain] CodecOPSD conditioning returned no 'minimax_refs' despite %d reference input(s) (autogrow=%s, keys=%s).",
+                total_refs,
+                uses_autogrow_dicts,
+                sorted(known),
+            )
+        else:
+            logging.info(
+                "[H3-Context-Chain] CodecOPSD encoded refs OK (images=%d, videos=%d, audios=%d, autogrow=%s).",
+                len(ref_images),
+                len(ref_videos),
+                len(ref_audios),
+                uses_autogrow_dicts,
+            )
+    return cond_out
+
+
+def _register_h3cc_routes():
+    if PromptServer is None or _aiohttp_web is None:
+        return
+    srv = getattr(PromptServer, "instance", None)
+    if srv is None or getattr(srv, "routes", None) is None:
+        return
+    routes = srv.routes
+    if getattr(routes, "__h3cc_routes_registered", False):
+        return
+
+    @routes.get("/h3_context_chain/codecopsd_status")
+    async def h3cc_codecopsd_status(request):
+        cond_key, lora_key = _find_codecopsd_nodes()
+        loras = _get_available_loras()
+        default_lora = ""
+        for item in loras:
+            if "codecopsd" in str(item).lower():
+                default_lora = str(item)
+                break
+        return _aiohttp_web.json_response({
+            "available": bool(cond_key and lora_key),
+            "cond_node": cond_key or "",
+            "lora_node": lora_key or "",
+            "loras": loras,
+            "default_lora": default_lora,
+        })
+
+    routes.__h3cc_routes_registered = True
+
+
+_register_h3cc_routes()
+
+
 def _trim_or_pad_audio_waveform(audio_dict, target_sec: float):
     """Return a clean, length-aligned AUDIO dict from raw driven input (skips Audio VAE decode)."""
     if not isinstance(audio_dict, dict) or "waveform" not in audio_dict:
@@ -488,137 +949,142 @@ def _run_chained_ccw_pass(
     prev_e_aud = 0
     dev = comfy.model_management.intermediate_device()
 
-    for i, (s_lat, e_lat) in enumerate(windows):
-        _check_interrupted()
-        s_blk = s_lat // 5
-        e_blk = max(0, (e_lat - 2) // 5)
-        s_frame = s_blk * 17
-        e_frame = e_blk * 17 + 5
+    try:
+        for i, (s_lat, e_lat) in enumerate(windows):
+            _check_interrupted()
+            s_blk = s_lat // 5
+            e_blk = max(0, (e_lat - 2) // 5)
+            s_frame = s_blk * 17
+            e_frame = e_blk * 17 + 5
 
-        if is_av and total_aud > 0:
-            s_aud = min(total_aud, max(0, int(round(s_frame * AUDIO_LATENT_FPS / FPS))))
-            if e_lat >= total_lat:
-                e_aud = total_aud
+            if is_av and total_aud > 0:
+                s_aud = min(total_aud, max(0, int(round(s_frame * AUDIO_LATENT_FPS / FPS))))
+                if e_lat >= total_lat:
+                    e_aud = total_aud
+                else:
+                    e_aud = min(total_aud, max(s_aud + 1, int(round(e_frame * AUDIO_LATENT_FPS / FPS))))
             else:
-                e_aud = min(total_aud, max(s_aud + 1, int(round(e_frame * AUDIO_LATENT_FPS / FPS))))
-        else:
-            s_aud, e_aud = 0, 0
+                s_aud, e_aud = 0, 0
 
-        win_v = full_v[:, :, s_lat:e_lat].detach().to(dev, copy=True)
-        win_a = full_a[:, :, :, s_aud:e_aud].detach().to(dev, copy=True) if is_av else None
+            win_v = full_v[:, :, s_lat:e_lat].detach().to(dev, copy=True)
+            win_a = full_a[:, :, :, s_aud:e_aud].detach().to(dev, copy=True) if is_av else None
 
-        ov_lat = max(0, prev_e_lat - s_lat) if i > 0 else 0
-        ov_aud = max(0, prev_e_aud - s_aud) if (i > 0 and is_av) else 0
+            ov_lat = max(0, prev_e_lat - s_lat) if i > 0 else 0
+            ov_aud = max(0, prev_e_aud - s_aud) if (i > 0 and is_av) else 0
 
-        noise_mask = None
-        driven_a_mask_val = float(max(0.0, min(1.0, 1.0 - float(driven_audio_strength))))
-        if i > 0 and ov_lat > 0:
-            win_v[:, :, :ov_lat] = out_v[:, :, s_lat:prev_e_lat].to(device=dev, dtype=win_v.dtype)
-            v_mask = torch.ones((win_v.shape[0], 1, win_v.shape[2], 1, 1), dtype=torch.float32, device=dev)
-            v_mask[:, :, :ov_lat] = v_mask_val
+            noise_mask = None
+            driven_a_mask_val = float(max(0.0, min(1.0, 1.0 - float(driven_audio_strength))))
+            if i > 0 and ov_lat > 0:
+                win_v[:, :, :ov_lat] = out_v[:, :, s_lat:prev_e_lat].to(device=dev, dtype=win_v.dtype)
+                v_mask = torch.ones((win_v.shape[0], 1, win_v.shape[2], 1, 1), dtype=torch.float32, device=dev)
+                v_mask[:, :, :ov_lat] = v_mask_val
 
-            if is_av and win_a is not None:
-                base_a_val = driven_a_mask_val if driven_audio_mode else 1.0
-                a_mask = torch.full((win_a.shape[0], 1, 1, win_a.shape[-1]), base_a_val, dtype=torch.float32, device=dev)
-                if ov_aud > 0:
-                    win_a[:, :, :, :ov_aud] = out_a[:, :, :, s_aud:prev_e_aud].to(device=dev, dtype=win_a.dtype)
-                    a_mask[:, :, :, :ov_aud] = min(a_mask_val, base_a_val)
+                if is_av and win_a is not None:
+                    base_a_val = driven_a_mask_val if driven_audio_mode else 1.0
+                    a_mask = torch.full((win_a.shape[0], 1, 1, win_a.shape[-1]), base_a_val, dtype=torch.float32, device=dev)
+                    if ov_aud > 0:
+                        win_a[:, :, :, :ov_aud] = out_a[:, :, :, s_aud:prev_e_aud].to(device=dev, dtype=win_a.dtype)
+                        a_mask[:, :, :, :ov_aud] = min(a_mask_val, base_a_val)
+                    noise_mask = comfy.nested_tensor.NestedTensor((v_mask, a_mask))
+                else:
+                    noise_mask = v_mask
+            elif driven_audio_mode and is_av and win_a is not None:
+                v_mask = torch.ones((win_v.shape[0], 1, win_v.shape[2], 1, 1), dtype=torch.float32, device=dev)
+                a_mask = torch.full((win_a.shape[0], 1, 1, win_a.shape[-1]), driven_a_mask_val, dtype=torch.float32, device=dev)
                 noise_mask = comfy.nested_tensor.NestedTensor((v_mask, a_mask))
+
+            win_samples = comfy.nested_tensor.NestedTensor((win_v, win_a)) if is_av else win_v
+
+            if num_conds == 0:
+                win_cond = conditioning
+            elif num_conds == num_windows:
+                win_cond = [conditioning[i]]
             else:
-                noise_mask = v_mask
-        elif driven_audio_mode and is_av and win_a is not None:
-            v_mask = torch.ones((win_v.shape[0], 1, win_v.shape[2], 1, 1), dtype=torch.float32, device=dev)
-            a_mask = torch.full((win_a.shape[0], 1, 1, win_a.shape[-1]), driven_a_mask_val, dtype=torch.float32, device=dev)
-            noise_mask = comfy.nested_tensor.NestedTensor((v_mask, a_mask))
+                c_idx = min(num_conds - 1, int(round(i * (num_conds - 1) / max(1, num_windows - 1))))
+                win_cond = [conditioning[c_idx]]
 
-        win_samples = comfy.nested_tensor.NestedTensor((win_v, win_a)) if is_av else win_v
+            _reset_step_cache_options(m)
+            guider = _make_basic_guider(m, win_cond)
+            win_seed = int(base_seed) + (i if seed_offset_per_window else 0)
+            win_samples = comfy.sample.fix_empty_latent_channels(guider.model_patcher, win_samples, noise_mask)
+            win_noise = _prepare_window_noise(None, win_samples, win_seed)
 
-        if num_conds == 0:
-            win_cond = conditioning
-        elif num_conds == num_windows:
-            win_cond = [conditioning[i]]
-        else:
-            c_idx = min(num_conds - 1, int(round(i * (num_conds - 1) / max(1, num_windows - 1))))
-            win_cond = [conditioning[c_idx]]
+            p_ratio = prog_start + (prog_end - prog_start) * (i / max(1, num_windows))
+            _send_h3cc_progress(unique_id, f"{stage_prefix} W{i + 1}/{num_windows}", p_ratio, i, num_windows)
 
-        guider = _make_basic_guider(m, win_cond)
-        win_seed = int(base_seed) + (i if seed_offset_per_window else 0)
-        win_samples = comfy.sample.fix_empty_latent_channels(guider.model_patcher, win_samples, noise_mask)
-        win_noise = _prepare_window_noise(None, win_samples, win_seed)
+            callback = None
+            if latent_preview is not None:
+                try:
+                    callback = latent_preview.prepare_callback(guider.model_patcher, max(1, sigmas.shape[-1] - 1))
+                except Exception:
+                    callback = None
 
-        p_ratio = prog_start + (prog_end - prog_start) * (i / max(1, num_windows))
-        _send_h3cc_progress(unique_id, f"{stage_prefix} W{i + 1}/{num_windows}", p_ratio, i, num_windows)
+            logging.info(
+                "[H3-Context-Chain] %s W%d/%d | lat [%d:%d] (ov=%d) | aud [%d:%d] (ov=%d) | seed=%d",
+                stage_prefix,
+                i + 1,
+                num_windows,
+                s_lat,
+                e_lat,
+                ov_lat,
+                s_aud,
+                e_aud,
+                ov_aud,
+                win_seed,
+            )
 
-        callback = None
-        if latent_preview is not None:
-            try:
-                callback = latent_preview.prepare_callback(guider.model_patcher, max(1, sigmas.shape[-1] - 1))
-            except Exception:
-                callback = None
+            res = guider.sample(
+                win_noise,
+                win_samples,
+                sampler,
+                sigmas,
+                denoise_mask=noise_mask,
+                callback=callback,
+                disable_pbar=False,
+                seed=win_seed,
+            )
 
-        logging.info(
-            "[H3-Context-Chain] %s W%d/%d | lat [%d:%d] (ov=%d) | aud [%d:%d] (ov=%d) | seed=%d",
-            stage_prefix,
-            i + 1,
-            num_windows,
-            s_lat,
-            e_lat,
-            ov_lat,
-            s_aud,
-            e_aud,
-            ov_aud,
-            win_seed,
-        )
+            if is_av and isinstance(res, comfy.nested_tensor.NestedTensor):
+                res_v, res_a = res.unbind()
+            else:
+                res_v, res_a = res, None
 
-        res = guider.sample(
-            win_noise,
-            win_samples,
-            sampler,
-            sigmas,
-            denoise_mask=noise_mask,
-            callback=callback,
-            disable_pbar=False,
-            seed=win_seed,
-        )
+            res_v_cpu = res_v.detach().to("cpu")
+            res_a_cpu = res_a.detach().to("cpu") if res_a is not None else None
 
-        if is_av and isinstance(res, comfy.nested_tensor.NestedTensor):
-            res_v, res_a = res.unbind()
-        else:
-            res_v, res_a = res, None
+            if i == 0:
+                v_len = min(e_lat - s_lat, int(res_v_cpu.shape[2]))
+                if v_len > 0:
+                    out_v[:, :, s_lat : s_lat + v_len] = res_v_cpu[:, :, :v_len]
+                if is_av and out_a is not None and res_a_cpu is not None:
+                    a_len = min(e_aud - s_aud, int(res_a_cpu.shape[-1]))
+                    if a_len > 0:
+                        out_a[:, :, :, s_aud : s_aud + a_len] = res_a_cpu[:, :, :, :a_len]
+            else:
+                v_new = min(e_lat - prev_e_lat, max(0, int(res_v_cpu.shape[2]) - ov_lat))
+                if v_new > 0:
+                    out_v[:, :, prev_e_lat : prev_e_lat + v_new] = res_v_cpu[:, :, ov_lat : ov_lat + v_new]
+                if is_av and out_a is not None and res_a_cpu is not None:
+                    res_a_len = int(res_a_cpu.shape[-1])
+                    cf = min(int(audio_crossfade), ov_aud, prev_e_aud - s_aud, prev_e_aud, res_a_len)
+                    if cf > 0 and ov_aud >= cf:
+                        w_fade = torch.linspace(0.0, 1.0, steps=cf + 2, dtype=torch.float32)[1:-1].view(1, 1, 1, cf)
+                        old_tail = out_a[:, :, :, prev_e_aud - cf : prev_e_aud].to(torch.float32)
+                        new_tail = res_a_cpu[:, :, :, ov_aud - cf : ov_aud].to(torch.float32)
+                        blended = (old_tail * (1.0 - w_fade) + new_tail * w_fade).to(out_a.dtype)
+                        out_a[:, :, :, prev_e_aud - cf : prev_e_aud] = blended
+                    a_new = min(e_aud - prev_e_aud, max(0, res_a_len - ov_aud))
+                    if a_new > 0:
+                        out_a[:, :, :, prev_e_aud : prev_e_aud + a_new] = res_a_cpu[:, :, :, ov_aud : ov_aud + a_new]
 
-        res_v_cpu = res_v.detach().to("cpu")
-        res_a_cpu = res_a.detach().to("cpu") if res_a is not None else None
+            prev_e_lat = e_lat
+            prev_e_aud = e_aud
 
-        if i == 0:
-            v_len = min(e_lat - s_lat, int(res_v_cpu.shape[2]))
-            if v_len > 0:
-                out_v[:, :, s_lat : s_lat + v_len] = res_v_cpu[:, :, :v_len]
-            if is_av and out_a is not None and res_a_cpu is not None:
-                a_len = min(e_aud - s_aud, int(res_a_cpu.shape[-1]))
-                if a_len > 0:
-                    out_a[:, :, :, s_aud : s_aud + a_len] = res_a_cpu[:, :, :, :a_len]
-        else:
-            v_new = min(e_lat - prev_e_lat, max(0, int(res_v_cpu.shape[2]) - ov_lat))
-            if v_new > 0:
-                out_v[:, :, prev_e_lat : prev_e_lat + v_new] = res_v_cpu[:, :, ov_lat : ov_lat + v_new]
-            if is_av and out_a is not None and res_a_cpu is not None:
-                res_a_len = int(res_a_cpu.shape[-1])
-                cf = min(int(audio_crossfade), ov_aud, prev_e_aud - s_aud, prev_e_aud, res_a_len)
-                if cf > 0 and ov_aud >= cf:
-                    w_fade = torch.linspace(0.0, 1.0, steps=cf + 2, dtype=torch.float32)[1:-1].view(1, 1, 1, cf)
-                    old_tail = out_a[:, :, :, prev_e_aud - cf : prev_e_aud].to(torch.float32)
-                    new_tail = res_a_cpu[:, :, :, ov_aud - cf : ov_aud].to(torch.float32)
-                    blended = (old_tail * (1.0 - w_fade) + new_tail * w_fade).to(out_a.dtype)
-                    out_a[:, :, :, prev_e_aud - cf : prev_e_aud] = blended
-                a_new = min(e_aud - prev_e_aud, max(0, res_a_len - ov_aud))
-                if a_new > 0:
-                    out_a[:, :, :, prev_e_aud : prev_e_aud + a_new] = res_a_cpu[:, :, :, ov_aud : ov_aud + a_new]
-
-        prev_e_lat = e_lat
-        prev_e_aud = e_aud
-
-        del res, res_v, res_a, win_samples, win_v, win_a, win_noise, noise_mask, guider
-        _maybe_soft_empty_cache(force=False)
+            del res, res_v, res_a, win_samples, win_v, win_a, win_noise, noise_mask, guider
+            _maybe_soft_empty_cache(force=False)
+    finally:
+        _release_cloned_patcher(m, model)
+        del m
 
     out_nested = comfy.nested_tensor.NestedTensor((out_v, out_a)) if is_av else out_v
     out_latent = latent_image.copy()
@@ -674,6 +1140,7 @@ def _run_native_cw_pass(
 
     m = model.clone()
     _clear_context_wrappers(m)
+    _reset_step_cache_options(m)
     m.model_options["context_handler"] = comfy.context_windows.IndexListContextHandler(
         context_schedule=comfy.context_windows.get_matching_context_schedule(
             comfy.context_windows.ContextSchedules.STATIC_STANDARD
@@ -715,16 +1182,20 @@ def _run_native_cw_pass(
         except Exception:
             callback = None
 
-    res = guider.sample(
-        noise,
-        samples,
-        sampler,
-        sigmas,
-        denoise_mask=denoise_mask,
-        callback=callback,
-        disable_pbar=False,
-        seed=int(base_seed),
-    )
+    try:
+        res = guider.sample(
+            noise,
+            samples,
+            sampler,
+            sigmas,
+            denoise_mask=denoise_mask,
+            callback=callback,
+            disable_pbar=False,
+            seed=int(base_seed),
+        )
+    finally:
+        _release_cloned_patcher(m, model)
+        del guider, m
     out_latent = latent_image.copy()
     out_latent["samples"] = res
     out_latent.pop("noise_mask", None)
@@ -752,6 +1223,7 @@ def _run_single_pass(
 
     m = model.clone()
     _clear_context_wrappers(m)
+    _reset_step_cache_options(m)
 
     guider = _make_basic_guider(m, conditioning)
     dev = comfy.model_management.intermediate_device()
@@ -775,16 +1247,20 @@ def _run_single_pass(
             callback = None
 
     logging.info("[H3-Context-Chain] Single pass (fuse_method=none) | seed=%d", int(base_seed))
-    res = guider.sample(
-        noise,
-        samples,
-        sampler,
-        sigmas,
-        denoise_mask=denoise_mask,
-        callback=callback,
-        disable_pbar=False,
-        seed=int(base_seed),
-    )
+    try:
+        res = guider.sample(
+            noise,
+            samples,
+            sampler,
+            sigmas,
+            denoise_mask=denoise_mask,
+            callback=callback,
+            disable_pbar=False,
+            seed=int(base_seed),
+        )
+    finally:
+        _release_cloned_patcher(m, model)
+        del guider, m
     out_latent = latent_image.copy()
     out_latent["samples"] = res
     out_latent.pop("noise_mask", None)
@@ -880,6 +1356,23 @@ class ComfyUIH3ContextChain:
                     "default": "same",
                     "tooltip": "Pass 2 (Latent Upscale) context window mode. 'same' follows fuse_method; select 'chained-ccw' or a native mode to split Pass 2 even when Pass 1 uses 'none'.",
                 }),
+                "strip_refs_pass2": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "Remove minimax_refs from Pass 2 (Latent Upscale) conditioning to speed up high-res refinement and lower VRAM. Safe at low denoise (0.25-0.35); turn OFF for high denoise.",
+                }),
+                "enable_disk_cache": ("BOOLEAN", {
+                    "default": True,
+                    "tooltip": "Persist Conditioning & Ref2VA cache to ComfyUI temp/h3cc_cond_cache (max 8 LRU files) so re-runs after restarts skip CLIP/VAE encoding.",
+                }),
+                "enable_codecopsd": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Optional bridge to official ComfyUI-CodecOPSD (if installed) for faster Ref2VA Pass 1 denoising via codec-guided reference token pruning.",
+                }),
+                "codecopsd_lora": ("STRING", {
+                    "default": "",
+                    "multiline": False,
+                    "tooltip": "CodecOPSD LoRA filename (e.g. codecopsd_minimax_h3_ref2va.safetensors) used when enable_codecopsd is ON.",
+                }),
             },
             "optional": _H3ContextOptionalDict({
                 "latent_upscale_model": ("LATENT_UPSCALE_MODEL", {"tooltip": "Optional MiniMax H3 3D Latent Upscaler model. Skipped when unconnected."}),
@@ -944,6 +1437,10 @@ class ComfyUIH3ContextChain:
         upscale_steps=3,
         upscale_denoise=0.30,
         upscale_fuse_method="same",
+        strip_refs_pass2=True,
+        enable_disk_cache=True,
+        enable_codecopsd=False,
+        codecopsd_lora="",
         enable_tiled_decode=False,
         enable_deflicker=True,
         deflicker_strength=1.0,
@@ -1045,35 +1542,153 @@ class ComfyUIH3ContextChain:
                 strength_a,
             )
 
+        # Ensure HTTP status route is registered once PromptServer is ready
+        _register_h3cc_routes()
+
+        # Check optional CodecOPSD availability when requested
+        use_opsd = False
+        opsd_cond_key = None
+        if bool(enable_codecopsd):
+            opsd_cond_key, opsd_lora_key = _find_codecopsd_nodes()
+            if opsd_cond_key and opsd_lora_key:
+                use_opsd = True
+            else:
+                logging.warning(
+                    "[H3-Context-Chain] enable_codecopsd=True but official ComfyUI-CodecOPSD nodes were not found; falling back to standard Ref2VA."
+                )
+
         # Build content-addressed cache key for Ref2VA + CLIP conditioning
         has_ref_video = any(kwargs.get(f"ref_video_{idx}") is not None for idx in range(1, 4))
+        img_fps = tuple(_fingerprint_tensor(kwargs.get(f"ref_image_{idx}")) for idx in range(1, 10))
+        vid_fps = tuple(
+            (_fingerprint_tensor(kwargs.get(f"ref_video_{idx}")), _fingerprint_audio(kwargs.get(f"ref_video_audio_{idx}")))
+            for idx in range(1, 4)
+        )
+        aud_fps = tuple(
+            "driven" if (idx == 1 and use_driven_audio) else _fingerprint_audio(kwargs.get(f"ref_audio_{idx}"))
+            for idx in range(1, 4)
+        )
         cond_cache_key = (
             id(clip),
             id(vae_video),
             id(vae_audio),
+            "opsd" if use_opsd else "std",
             str(ref_image_size),
-            (w_px, h_px) if ref_image_size == "match" else None,
-            frame_count if has_ref_video else None,
+            (w_px, h_px) if (ref_image_size == "match" or use_opsd) else None,
+            frame_count if (has_ref_video or use_opsd) else None,
             str(audio_mode),
             tuple(resolved_prompts),
-            tuple(_fingerprint_tensor(kwargs.get(f"ref_image_{idx}")) for idx in range(1, 10)),
-            tuple(
-                (_fingerprint_tensor(kwargs.get(f"ref_video_{idx}")), _fingerprint_audio(kwargs.get(f"ref_video_audio_{idx}")))
-                for idx in range(1, 4)
-            ),
-            tuple(
-                "driven" if (idx == 1 and use_driven_audio) else _fingerprint_audio(kwargs.get(f"ref_audio_{idx}"))
-                for idx in range(1, 4)
-            ),
+            img_fps,
+            vid_fps,
+            aud_fps,
         )
+        stable_disk_key = _make_stable_disk_key([
+            "v033",
+            "opsd" if use_opsd else "std",
+            str(ref_image_size),
+            [w_px, h_px] if (ref_image_size == "match" or use_opsd) else None,
+            int(frame_count) if (has_ref_video or use_opsd) else None,
+            str(audio_mode),
+            list(resolved_prompts),
+            list(img_fps),
+            [list(x) for x in vid_fps],
+            list(aud_fps),
+        ]) if bool(enable_disk_cache) else None
 
         cached_cond = _H3CC_COND_CACHE.get(cond_cache_key)
         if cached_cond is not None:
             _H3CC_COND_CACHE.move_to_end(cond_cache_key)
             combined_cond = _clone_cond_list(cached_cond)
             _send_h3cc_progress(unique_id, "Conditioning (cached)", 0.20, -1, num_windows)
-            logging.info("[H3-Context-Chain] Conditioning & Ref2VA cache HIT (%d windows) — skipped CLIP/VAE re-encode.", num_windows)
+            logging.info("[H3-Context-Chain] Conditioning & Ref2VA RAM cache HIT (%d windows) — skipped CLIP/VAE re-encode.", num_windows)
+        elif stable_disk_key is not None and (disk_cond := _disk_cache_get(stable_disk_key)) is not None:
+            _lru_put(_H3CC_COND_CACHE, cond_cache_key, disk_cond, _H3CC_COND_CACHE_MAX)
+            combined_cond = _clone_cond_list(disk_cond)
+            _send_h3cc_progress(unique_id, "Conditioning (disk cache)", 0.20, -1, num_windows)
+            logging.info("[H3-Context-Chain] Conditioning & Ref2VA DISK cache HIT (%s, %d windows).", stable_disk_key[:10], num_windows)
+        elif use_opsd:
+            # Optional CodecOPSD Conditioning path (delegates to official installed node)
+            opsd_imgs = [kwargs.get(f"ref_image_{idx}") for idx in range(1, 10) if kwargs.get(f"ref_image_{idx}") is not None]
+            opsd_vids = []
+            opsd_vauds = []
+            for idx in range(1, 4):
+                vf = kwargs.get(f"ref_video_{idx}")
+                if vf is not None:
+                    opsd_vids.append(vf)
+                    opsd_vauds.append(kwargs.get(f"ref_video_audio_{idx}"))
+            opsd_auds = [
+                kwargs.get(f"ref_audio_{idx}")
+                for idx in range(1, 4)
+                if kwargs.get(f"ref_audio_{idx}") is not None and not (idx == 1 and use_driven_audio)
+            ]
+            combined_cond = []
+            opsd_prompt_cache = {}
+            try:
+                for i, full_prompt in enumerate(resolved_prompts):
+                    _check_interrupted()
+                    _send_h3cc_progress(unique_id, f"CodecOPSD Cond W{i + 1}/{num_windows}", 0.06 + 0.14 * (i / max(1, num_windows)), i, num_windows)
+                    if full_prompt in opsd_prompt_cache:
+                        cond_i = _clone_cond_list(opsd_prompt_cache[full_prompt])
+                    else:
+                        cond_i = _encode_window_with_codecopsd(
+                            opsd_cond_key,
+                            clip=clip,
+                            vae_video=vae_video,
+                            vae_audio=vae_audio,
+                            prompt=full_prompt,
+                            width=w_px,
+                            height=h_px,
+                            frame_count=frame_count,
+                            ref_image_size=ref_image_size,
+                            ref_images=opsd_imgs,
+                            ref_videos=opsd_vids,
+                            ref_video_audios=opsd_vauds,
+                            ref_audios=opsd_auds,
+                        )
+                        opsd_prompt_cache[full_prompt] = cond_i
+                        cond_i = _clone_cond_list(cond_i)
+                    combined_cond.extend(cond_i)
+                cond_cpu = _move_structure_to_cpu(combined_cond)
+                _lru_put(_H3CC_COND_CACHE, cond_cache_key, cond_cpu, _H3CC_COND_CACHE_MAX)
+                if stable_disk_key is not None:
+                    _disk_cache_put(stable_disk_key, cond_cpu)
+                logging.info("[H3-Context-Chain] Encoded %d window(s) via optional ComfyUI-CodecOPSD bridge.", num_windows)
+            except Exception as e:
+                if _is_interrupt_exc(e):
+                    raise
+                logging.warning("[H3-Context-Chain] CodecOPSD conditioning failed (%s); falling back to standard Ref2VA.", e)
+                use_opsd = False
+                combined_cond = None
+                cond_cache_key = (
+                    id(clip),
+                    id(vae_video),
+                    id(vae_audio),
+                    "std",
+                    str(ref_image_size),
+                    (w_px, h_px) if ref_image_size == "match" else None,
+                    frame_count if has_ref_video else None,
+                    str(audio_mode),
+                    tuple(resolved_prompts),
+                    img_fps,
+                    vid_fps,
+                    aud_fps,
+                )
+                stable_disk_key = _make_stable_disk_key([
+                    "v033",
+                    "std",
+                    str(ref_image_size),
+                    [w_px, h_px] if ref_image_size == "match" else None,
+                    int(frame_count) if has_ref_video else None,
+                    str(audio_mode),
+                    list(resolved_prompts),
+                    list(img_fps),
+                    [list(x) for x in vid_fps],
+                    list(aud_fps),
+                ]) if bool(enable_disk_cache) else None
         else:
+            combined_cond = None
+
+        if combined_cond is None:
             ref_items = []
             ref_blocks = []
 
@@ -1177,65 +1792,84 @@ class ComfyUIH3ContextChain:
                     cond_i = _clone_cond_list(cond_i)
                 combined_cond.extend(cond_i)
 
-            # Store CPU-offloaded copy in LRU cache (zero GPU VRAM retained)
-            _lru_put(_H3CC_COND_CACHE, cond_cache_key, _move_structure_to_cpu(combined_cond), _H3CC_COND_CACHE_MAX)
+            # Store CPU-offloaded copy in RAM LRU cache (and optional disk cache)
+            cond_cpu = _move_structure_to_cpu(combined_cond)
+            _lru_put(_H3CC_COND_CACHE, cond_cache_key, cond_cpu, _H3CC_COND_CACHE_MAX)
+            if stable_disk_key is not None:
+                _disk_cache_put(stable_disk_key, cond_cpu)
             del ref_items, ref_blocks, prompt_cache
 
         # 3. Pass 1 Sampling (20% -> 58%)
         _check_interrupted()
+        p1_model = model
+        if use_opsd:
+            try:
+                p1_model = _apply_codecopsd_lora_patch(model, codecopsd_lora)
+                logging.info("[H3-Context-Chain] Applied optional CodecOPSD LoRA patch for Pass 1.")
+            except Exception as e:
+                if _is_interrupt_exc(e):
+                    raise
+                logging.warning("[H3-Context-Chain] CodecOPSD LoRA patch failed (%s); running Pass 1 with base model.", e)
+                p1_model = model
+
         sampler = comfy.samplers.sampler_object(sampler_name)
-        sigmas_p1 = _calculate_sigmas(model, scheduler, int(steps), 1.0)
+        sigmas_p1 = _calculate_sigmas(p1_model, scheduler, int(steps), 1.0)
         use_ccw = str(fuse_method) == "chained-ccw"
 
-        if use_none:
-            _send_h3cc_progress(unique_id, "Sampling (Single)...", 0.25, 0, 1)
-            pass1_latent = _run_single_pass(
-                model=model,
-                conditioning=combined_cond,
-                latent_image=latent,
-                base_seed=int(noise_seed),
-                sampler=sampler,
-                sigmas=sigmas_p1,
-                driven_audio_mode=bool(use_driven_audio),
-                driven_audio_strength=float(audio_driven_strength),
-            )
-        elif use_ccw:
-            pass1_latent = _run_chained_ccw_pass(
-                model=model,
-                conditioning=combined_cond,
-                latent_image=latent,
-                base_seed=int(noise_seed),
-                sampler=sampler,
-                sigmas=sigmas_p1,
-                context_length=aligned_ctx_len,
-                context_overlap=aligned_ctx_ov,
-                anchor_strength=float(anchor_strength),
-                audio_anchor_strength=float(audio_anchor_strength),
-                audio_crossfade=int(audio_crossfade),
-                seed_offset_per_window=bool(seed_offset_per_window),
-                unique_id=unique_id,
-                stage_prefix="Sampling",
-                prog_start=0.20,
-                prog_end=0.58,
-                driven_audio_mode=bool(use_driven_audio),
-                driven_audio_strength=float(audio_driven_strength),
-            )
-        else:
-            _send_h3cc_progress(unique_id, "Sampling...", 0.25, -1, num_windows)
-            pass1_latent = _run_native_cw_pass(
-                model=model,
-                conditioning=combined_cond,
-                latent_image=latent,
-                base_seed=int(noise_seed),
-                sampler=sampler,
-                sigmas=sigmas_p1,
-                ctx_len_lat=ctx_len_lat,
-                ctx_ov_lat=ctx_ov_lat,
-                fuse_method=str(fuse_method),
-                freenoise=bool(freenoise),
-                driven_audio_mode=bool(use_driven_audio),
-                driven_audio_strength=float(audio_driven_strength),
-            )
+        try:
+            if use_none:
+                _send_h3cc_progress(unique_id, "Sampling (Single)...", 0.25, 0, 1)
+                pass1_latent = _run_single_pass(
+                    model=p1_model,
+                    conditioning=combined_cond,
+                    latent_image=latent,
+                    base_seed=int(noise_seed),
+                    sampler=sampler,
+                    sigmas=sigmas_p1,
+                    driven_audio_mode=bool(use_driven_audio),
+                    driven_audio_strength=float(audio_driven_strength),
+                )
+            elif use_ccw:
+                pass1_latent = _run_chained_ccw_pass(
+                    model=p1_model,
+                    conditioning=combined_cond,
+                    latent_image=latent,
+                    base_seed=int(noise_seed),
+                    sampler=sampler,
+                    sigmas=sigmas_p1,
+                    context_length=aligned_ctx_len,
+                    context_overlap=aligned_ctx_ov,
+                    anchor_strength=float(anchor_strength),
+                    audio_anchor_strength=float(audio_anchor_strength),
+                    audio_crossfade=int(audio_crossfade),
+                    seed_offset_per_window=bool(seed_offset_per_window),
+                    unique_id=unique_id,
+                    stage_prefix="Sampling",
+                    prog_start=0.20,
+                    prog_end=0.58,
+                    driven_audio_mode=bool(use_driven_audio),
+                    driven_audio_strength=float(audio_driven_strength),
+                )
+            else:
+                _send_h3cc_progress(unique_id, "Sampling...", 0.25, -1, num_windows)
+                pass1_latent = _run_native_cw_pass(
+                    model=p1_model,
+                    conditioning=combined_cond,
+                    latent_image=latent,
+                    base_seed=int(noise_seed),
+                    sampler=sampler,
+                    sigmas=sigmas_p1,
+                    ctx_len_lat=ctx_len_lat,
+                    ctx_ov_lat=ctx_ov_lat,
+                    fuse_method=str(fuse_method),
+                    freenoise=bool(freenoise),
+                    driven_audio_mode=bool(use_driven_audio),
+                    driven_audio_strength=float(audio_driven_strength),
+                )
+        finally:
+            if p1_model is not model:
+                _release_cloned_patcher(p1_model, model)
+            p1_model = None
 
         # Preserve clean Pass 1 audio latent on CPU and immediately release Pass 1 wrapper
         # (prevents 2nd-pass AAC NaN corruption AND avoids pinning Pass 1 video latent during Pass 2)
@@ -1273,7 +1907,11 @@ class ComfyUIH3ContextChain:
             del p1_v, video_tensor_for_decode, up_v_dict
 
             if p1_a_cpu is not None:
-                p1_a_aligned = p1_a_cpu.to(device=up_v_tensor.device) if isinstance(p1_a_cpu, torch.Tensor) else p1_a_cpu
+                p1_a_aligned = (
+                    p1_a_cpu.to(device=up_v_tensor.device, dtype=up_v_tensor.dtype)
+                    if isinstance(p1_a_cpu, torch.Tensor)
+                    else p1_a_cpu
+                )
                 up_av_latent = {"samples": comfy.nested_tensor.NestedTensor((up_v_tensor, p1_a_aligned))}
             else:
                 up_av_latent = {"samples": up_v_tensor}
@@ -1287,11 +1925,18 @@ class ComfyUIH3ContextChain:
                 p2_use_ccw = p2_fuse == "chained-ccw"
                 p2_num_windows = 1 if p2_use_none else len(info["windows"])
 
+                # Strip minimax_refs in Pass 2 when requested (or when Pass 1 used CodecOPSD pruned refs on base model)
+                if bool(strip_refs_pass2) or use_opsd:
+                    p2_cond = _strip_minimax_refs(combined_cond)
+                    logging.info("[H3-Context-Chain] Pass 2 running without minimax_refs (strip_refs_pass2=%s, codecopsd=%s).", bool(strip_refs_pass2), use_opsd)
+                else:
+                    p2_cond = combined_cond
+
                 if p2_use_none:
                     _send_h3cc_progress(unique_id, "Upscaling (Single)...", 0.65, 0, 1)
                     pass2_latent = _run_single_pass(
                         model=model,
-                        conditioning=combined_cond,
+                        conditioning=p2_cond,
                         latent_image=up_av_latent,
                         base_seed=int(noise_seed),
                         sampler=sampler,
@@ -1302,7 +1947,7 @@ class ComfyUIH3ContextChain:
                 elif p2_use_ccw:
                     pass2_latent = _run_chained_ccw_pass(
                         model=model,
-                        conditioning=combined_cond,
+                        conditioning=p2_cond,
                         latent_image=up_av_latent,
                         base_seed=int(noise_seed),
                         sampler=sampler,
@@ -1324,7 +1969,7 @@ class ComfyUIH3ContextChain:
                     _send_h3cc_progress(unique_id, "Upscaling...", 0.65, -1, p2_num_windows)
                     pass2_latent = _run_native_cw_pass(
                         model=model,
-                        conditioning=combined_cond,
+                        conditioning=p2_cond,
                         latent_image=up_av_latent,
                         base_seed=int(noise_seed),
                         sampler=sampler,
@@ -1336,6 +1981,7 @@ class ComfyUIH3ContextChain:
                         driven_audio_mode=bool(use_driven_audio),
                         driven_audio_strength=float(audio_driven_strength),
                     )
+                del p2_cond
                 p2_s = pass2_latent["samples"]
                 video_tensor_for_decode = p2_s.unbind()[0] if isinstance(p2_s, comfy.nested_tensor.NestedTensor) else p2_s
                 del pass2_latent, p2_s, up_av_latent, up_v_tensor
@@ -1344,6 +1990,7 @@ class ComfyUIH3ContextChain:
                 del up_av_latent
 
         del combined_cond
+        gc.collect()
         _maybe_soft_empty_cache(force=True)
 
         # 5. VAE Decoding (80% -> 90%) — pass video-only tensor to VAEDecode
@@ -1662,6 +2309,8 @@ def _create_standalone_ccw_outer_sample_wrapper(
                     i + 1, num_windows, s_lat, e_lat, ov_lat, s_aud, e_aud, ov_aud, win_seed,
                 )
 
+                if guider is not None and hasattr(guider, "model_patcher"):
+                    _reset_step_cache_options(guider.model_patcher)
                 res = executor(
                     exec_noise,
                     exec_samples,

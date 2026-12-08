@@ -83,6 +83,19 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
   * Nodes 2.0 の I/O 折りたたみはカード要素の変化・未適用検知時のみ実行し、`display: none` を使わない 0px レイアウト折り畳みでタブ切替時のワイヤー切断を防止。スピンボタン参照のキャッシュ化により毎周期の `querySelectorAll()` を廃止しています。
   * `node.properties` 内の `aux_id` / `cnr_id` / `ver` が `null` の場合は自動削除し、`Ctrl+C` 複製時の Zod スキーマ検証エラーを防止しています。
 
+
+### 5. v0.3.0 高速化・GC 防止・オプショナル CodecOPSD ブリッジ
+* **クローン `ModelPatcher` のクリーン解放（`_release_cloned_patcher`）＆ ステップキャッシュ分離（`_reset_step_cache_options`）**：
+  * 一時クローンした `ModelPatcher` の循環参照（`wrappers` / `context_handler` 等）を `finally:` で確実に切り離し（`ModelPatcher.__del__` が参照する必須キーは保持）、連続生成時の `Potential memory leak detected with model MiniMaxH3, doing a full garbage collect` による数秒フリーズを防止します。
+  * CCW の各ウィンドウ境界および各パス入口で `EasyCache` / `Spectrum` / `TeaCache` 系のステップキャッシュ状態をリセットするため、キャッシュ系パッチを `chained-ccw` と安全に併用できます。
+* **Pass 2 参照除外トグル（`Strip Refs P2` / `strip_refs_pass2`、既定 `True`）**：
+  * Pass 1 は通常どおり全参照（`minimax_refs`）で生成し、Pass 2（Latent Upscale）のみ `minimax_refs` を外して高解像度時の 3D Attention 計算量と VRAM を削減します（`ref_video` や複数枚の `ref_image` があり、`upscale_denoise = 0.25〜0.35` で軽く仕上げる際に有効）。
+* **Conditioning ディスク永続キャッシュ（`Disk Cond Cache` / `enable_disk_cache`、既定 `True`）**：
+  * CPU 退避した Ref2VA ＋ CLIP コンディショニングを `temp/h3cc_cond_cache/*.pt` へ永続保存（コンテンツハッシュ SHA-256 キー・最大 8 ファイルの LRU 自動掃除付き）。ComfyUI 再起動後や複数シーンを行き来する際の Qwen3-VL 再エンコードをスキップできます。
+* **オプショナル ComfyUI-CodecOPSD ブリッジ（`CodecOPSD` / `enable_codecopsd`、`OPSD LoRA` / `codecopsd_lora`）**：
+  * ライセンス整合性（本パックは **GPL-3.0**）を保つため、CodecOPSD のソースコードは **1 行も同梱していません**。実行時・UI 起動時に `GET /h3_context_chain/codecopsd_status` で公式 [`Kiteretsu77/CodecOPSD`](https://github.com/Kiteretsu77/CodecOPSD) の導入有無を動的チェックし、未導入環境では UI 項目を自動でグレーアウトします。
+  * 導入済みかつ ON のときは、Pass 1 のみ公式 CodecOPSD のコンディショナーと専用 LoRA パッチを動的呼び出しし、Pass 2 は未パッチの元モデル（`minimax_refs` 除外）で安全に実行します。
+
 ---
 
 ## 同梱ワークフロー

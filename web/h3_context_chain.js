@@ -49,6 +49,10 @@ const COMPACT_WIDGET_NAMES = [
     "audio_mode",
     "audio_driven_strength",
     "upscale_fuse_method",
+    "strip_refs_pass2",
+    "enable_disk_cache",
+    "enable_codecopsd",
+    "codecopsd_lora",
 ];
 
 // Dynamic auto-grow input groups: start with _1, grow up to max as connected
@@ -1198,7 +1202,7 @@ function parseState(raw, fallbackProp) {
                     base.seedMode = obj.seedMode;
                 }
                 base.samplerCompact = Boolean(obj.samplerCompact);
-                if (Array.isArray(obj.size) && obj.size.length === 2) {
+                if (isSizePair(obj.size)) {
                     base.size = [Number(obj.size[0]) || DEFAULT_W, Number(obj.size[1]) || DEFAULT_H];
                 }
                 return base;
@@ -2091,6 +2095,36 @@ function injectStylesOnce() {
 // Main UI Setup
 // =========================================================================
 
+let _h3ccOpsdStatus = { loaded: false, available: false, loras: [], default_lora: "" };
+let _h3ccOpsdPromise = null;
+
+function fetchCodecOpsdStatusOnce(onUpdate) {
+    if (_h3ccOpsdStatus.loaded) {
+        onUpdate?.(_h3ccOpsdStatus);
+        return;
+    }
+    if (!_h3ccOpsdPromise) {
+        _h3ccOpsdPromise = (async () => {
+            try {
+                const resp = await api.fetchApi("/h3_context_chain/codecopsd_status");
+                if (resp && resp.ok) {
+                    const data = await resp.json();
+                    _h3ccOpsdStatus = {
+                        loaded: true,
+                        available: Boolean(data?.available),
+                        loras: Array.isArray(data?.loras) ? data.loras.map(String) : [],
+                        default_lora: typeof data?.default_lora === "string" ? data.default_lora : "",
+                    };
+                    return _h3ccOpsdStatus;
+                }
+            } catch (_) {}
+            _h3ccOpsdStatus = { loaded: true, available: false, loras: [], default_lora: "" };
+            return _h3ccOpsdStatus;
+        })();
+    }
+    _h3ccOpsdPromise.then((st) => onUpdate?.(st));
+}
+
 function setupContextConditioningUI(node) {
     if (node._h3ccInitialized) return;
     node._h3ccInitialized = true;
@@ -2098,6 +2132,10 @@ function setupContextConditioningUI(node) {
 
     const hideAllNativeWidgets = () => {
         for (const name of COMPACT_WIDGET_NAMES) hideRawWidget(node, name);
+        const wCag = getWidget(node, "control_after_generate");
+        if (wCag && wCag.value !== "fixed") {
+            wCag.value = "fixed";
+        }
     };
 
     const wDur = getWidget(node, "duration_sec");
@@ -2445,6 +2483,10 @@ function setupContextConditioningUI(node) {
         const wDefDir = getWidget(node, "deflicker_direction");
         const wAudioMode = getWidget(node, "audio_mode");
         const wAudioStr = getWidget(node, "audio_driven_strength");
+        const wStripRefsP2 = getWidget(node, "strip_refs_pass2");
+        const wDiskCache = getWidget(node, "enable_disk_cache");
+        const wEnOpsd = getWidget(node, "enable_codecopsd");
+        const wOpsdLora = getWidget(node, "codecopsd_lora");
 
         // Bridge-style 9-10 digit 32-bit seed (e.g. 231801027)
         const randomSeedValue = () => Math.floor(100000000 + Math.random() * 2047483647);
@@ -2675,10 +2717,65 @@ function setupContextConditioningUI(node) {
             rebuildWindows(true);
         });
 
+        const chkStripP2 = makeBridgeCheckbox(wStripRefsP2);
+        const chkDiskCache = makeBridgeCheckbox(wDiskCache);
+
         const rUpEn = makeBridgeRow("Latent Upscale", chkUp, "Enable 2nd-pass Latent Upscale (skipped if model unconnected)");
         const rUpScale = makeBridgeRow("Upscale Scale", numUpScale.box, "Resolution multiplier for 2nd-pass upscale");
         const rUpSteps = makeBridgeRow("Upscale Steps", numUpSteps.box, "2nd-pass sampling steps");
         const rUpDen = makeBridgeRow("Upscale Denoise", numUpDen.box, "2nd-pass denoise strength");
+        const rStripP2 = makeBridgeRow("Strip Refs P2", chkStripP2, "Remove minimax_refs from Pass 2 conditioning to accelerate high-res refinement (safe at low denoise 0.25-0.35)");
+        const rDiskCache = makeBridgeRow("Disk Cond Cache", chkDiskCache, "Persist Conditioning & Ref2VA cache to temp/h3cc_cond_cache (max 8 LRU files) across restarts");
+
+        // Optional CodecOPSD Bridge section (auto-disabled if official ComfyUI-CodecOPSD is not installed)
+        const opsdDiv = document.createElement("div");
+        opsdDiv.className = "h3cc-b-div";
+        const chkOpsd = makeBridgeCheckbox(wEnOpsd);
+        const selOpsdLora = document.createElement("select");
+        selOpsdLora.className = "h3cc-b-sel";
+        selOpsdLora.addEventListener("change", () => {
+            commitWidget(wOpsdLora, selOpsdLora.value);
+            syncAioControls?.();
+        });
+        const populateOpsdLoraOptions = (loras, defaultLora) => {
+            const curVal = String(wOpsdLora?.value ?? "").trim();
+            selOpsdLora.innerHTML = "";
+            const optNone = document.createElement("option");
+            optNone.value = "";
+            optNone.textContent = loras.length > 0 ? "(auto detect)" : "(not installed)";
+            selOpsdLora.appendChild(optNone);
+            const seen = new Set([""]);
+            for (const item of loras) {
+                const s = String(item);
+                if (seen.has(s)) continue;
+                seen.add(s);
+                const o = document.createElement("option");
+                o.value = s;
+                o.textContent = s;
+                selOpsdLora.appendChild(o);
+            }
+            if (curVal && !seen.has(curVal)) {
+                const o = document.createElement("option");
+                o.value = curVal;
+                o.textContent = curVal;
+                selOpsdLora.appendChild(o);
+            }
+            if (!curVal && defaultLora && _h3ccOpsdStatus.available) {
+                commitWidget(wOpsdLora, defaultLora);
+                selOpsdLora.value = defaultLora;
+            } else {
+                selOpsdLora.value = curVal;
+            }
+        };
+        populateOpsdLoraOptions(_h3ccOpsdStatus.loras, _h3ccOpsdStatus.default_lora);
+
+        const rOpsdEn = makeBridgeRow("CodecOPSD", chkOpsd, "Optional bridge to official ComfyUI-CodecOPSD (install Kiteretsu77/CodecOPSD to enable)");
+        const rOpsdLora = makeBridgeRow("OPSD LoRA", selOpsdLora, "CodecOPSD LoRA file (e.g. codecopsd_minimax_h3_ref2va.safetensors) for Pass 1");
+
+        fetchCodecOpsdStatusOnce((st) => {
+            populateOpsdLoraOptions(st.loras, st.default_lora);
+            syncAioControls?.();
+        });
 
         // Deflicker & Tiled Decode section
         const defDiv = document.createElement("div");
@@ -2708,7 +2805,8 @@ function setupContextConditioningUI(node) {
             rSteps, rSeed,
             ccwDiv, rAnchorV, rAnchorA, rAudFade, rSeedOff,
             audDiv, rAudMode, rAudStr,
-            upDiv, rUpEn, rUpScale, rUpSteps, rUpDen,
+            upDiv, rUpEn, rUpScale, rUpSteps, rUpDen, rStripP2, rDiskCache,
+            opsdDiv, rOpsdEn, rOpsdLora,
             defDiv, rDefEn, rDefStr, rDefDir, rTiled
         );
         bridgeCardEl.append(bHead, bBody);
@@ -2743,10 +2841,28 @@ function setupContextConditioningUI(node) {
             chkSeedOff.checked = Boolean(wSeedOff?.value);
 
             chkUp.checked = upOn;
-            for (const el of [rUpScale, rUpSteps, rUpDen]) el.classList.toggle("dimmed", !upOn);
+            for (const el of [rUpScale, rUpSteps, rUpDen, rStripP2]) el.classList.toggle("dimmed", !upOn);
+            chkStripP2.checked = Boolean(wStripRefsP2?.value);
+            chkDiskCache.checked = Boolean(wDiskCache?.value);
             if (document.activeElement !== numUpScale.inp) numUpScale.inp.value = numUpScale.fmt(Number(wUpScale?.value ?? 1.5));
             if (document.activeElement !== numUpSteps.inp) numUpSteps.inp.value = numUpSteps.fmt(Number(wUpSteps?.value ?? 3));
             if (document.activeElement !== numUpDen.inp) numUpDen.inp.value = numUpDen.fmt(Number(wUpDenoise?.value ?? 0.30));
+
+            const opsdAvail = Boolean(_h3ccOpsdStatus.available);
+            const opsdOn = opsdAvail && Boolean(wEnOpsd?.value);
+            chkOpsd.checked = Boolean(wEnOpsd?.value);
+            chkOpsd.disabled = !opsdAvail;
+            rOpsdEn.classList.toggle("disabled", !opsdAvail);
+            rOpsdEn.title = opsdAvail
+                ? "Enable optional ComfyUI-CodecOPSD bridge for faster Ref2VA Pass 1 denoising"
+                : "Official ComfyUI-CodecOPSD not detected (install Kiteretsu77/CodecOPSD to enable)";
+            const opsdLoraDisabled = !opsdAvail || !opsdOn;
+            selOpsdLora.disabled = opsdLoraDisabled;
+            rOpsdLora.classList.toggle("disabled", !opsdAvail);
+            rOpsdLora.classList.toggle("dimmed", opsdAvail && !opsdOn);
+            if (wOpsdLora?.value != null && selOpsdLora.value !== String(wOpsdLora.value)) {
+                selOpsdLora.value = String(wOpsdLora.value);
+            }
 
             const defOn = Boolean(wEnDef?.value);
             chkDef.checked = defOn;
@@ -2775,6 +2891,8 @@ function setupContextConditioningUI(node) {
                 `${selSampler.value}/${selSched.value}`,
                 `${Math.round(Number(wSteps?.value ?? 8))}st`,
                 ...(refAud1Linked && isDrivenMode ? [`Aud:Driven(${Number(wAudioStr?.value ?? 1.0).toFixed(2)})`] : []),
+                ...(opsdOn ? ["OPSD"] : []),
+                ...(Boolean(wDiskCache?.value) ? ["DiskCache"] : []),
                 upOn ? `Up ${Number(wUpScale?.value ?? 1.5).toFixed(1)}x${rawUpFuseVal !== "same" ? ` (${rawUpFuseVal})` : ""}` : "Up OFF",
                 defOn ? `Def ${Number(wDefStr?.value ?? 1.0).toFixed(2)}` : "Def OFF",
             ];
@@ -3673,6 +3791,22 @@ function setupContextConditioningUI(node) {
         if (wUf && (typeof wUf.value !== "string" || !wUf.value.trim())) {
             wUf.value = "same";
         }
+        const boolDefaults = {
+            strip_refs_pass2: true,
+            enable_disk_cache: true,
+            enable_codecopsd: false,
+        };
+        for (const [bName, defBool] of Object.entries(boolDefaults)) {
+            const wb = getWidget(node, bName);
+            if (!wb) continue;
+            if (typeof wb.value !== "boolean") {
+                wb.value = wb.value === undefined || wb.value === null || wb.value === "" ? defBool : Boolean(wb.value);
+            }
+        }
+        const wOl = getWidget(node, "codecopsd_lora");
+        if (wOl && typeof wOl.value !== "string") wOl.value = "";
+        const wCag = getWidget(node, "control_after_generate");
+        if (wCag && wCag.value !== "fixed") wCag.value = "fixed";
     };
 
     node._h3ccRefreshFromNode = () => {
@@ -3688,7 +3822,7 @@ function setupContextConditioningUI(node) {
         syncLinkedInputsAndControls();
         rebuildWindows(true);
         ioCtrl.applyCollapse(true);
-        if (Array.isArray(state.size)) {
+        if (isSizePair(state.size)) {
             node.setSize([Math.max(MIN_W, state.size[0]), Math.max(440, state.size[1])]);
         }
     };

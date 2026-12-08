@@ -84,6 +84,19 @@ A drop-in **`MODEL -> MODEL`** replacement for ComfyUI's native `MiniMaxH3Contex
   * Nodes 2.0 I/O slot collapse runs DOM queries only when the node card mounts or loses collapse markers, uses `0px` layout collapsing (never `display: none`, preserving wire links across workflow tab switches), and caches spin button references to eliminate per-tick `querySelectorAll()`.
   * Sanitizes `aux_id` / `cnr_id` / `ver` `null` properties on `onNodeCreated` / `onConfigure` / `onSerialize` to prevent ComfyUI `Ctrl+C` Zod validation errors.
 
+
+### 5. v0.3.0 Performance, Memory & Optional CodecOPSD Bridge
+* **Clean Cloned `ModelPatcher` Release (`_release_cloned_patcher`) & Step-Cache Isolation (`_reset_step_cache_options`)**:
+  * Breaks circular wrapper/`context_handler` references on temporary cloned `ModelPatcher`s in `finally:` blocks (without removing keys required by `ModelPatcher.__del__`), preventing `Potential memory leak detected with model MiniMaxH3, doing a full garbage collect` stalls during consecutive runs.
+  * Resets per-run step-cache states (`EasyCache`, `Spectrum`, `TeaCache`) at every CCW window boundary so step-caching patches can be combined safely with `chained-ccw` without cross-window corruption.
+* **Optional Pass 2 `minimax_refs` Stripping (`Strip Refs P2` / `strip_refs_pass2`, default `True`)**:
+  * Strips `minimax_refs` from Pass 2 conditioning while keeping Pass 1 full Ref2VA intact, reducing 3D Attention token count and VRAM during high-resolution Pass 2 refinement (recommended at low denoise `0.25–0.35` when using reference videos or multiple reference images).
+* **Persistent Disk Conditioning Cache (`Disk Cond Cache` / `enable_disk_cache`, default `True`)**:
+  * Persists CPU-offloaded Ref2VA + CLIP conditionings to `temp/h3cc_cond_cache/*.pt` (content-addressed SHA-256 key, max 8 LRU files with automatic eviction) so re-runs after ComfyUI restarts or across multiple scenes skip Qwen3-VL and VAE re-encoding.
+* **Optional ComfyUI-CodecOPSD Bridge (`CodecOPSD` / `enable_codecopsd`, `OPSD LoRA` / `codecopsd_lora`)**:
+  * Zero CodecOPSD source code is bundled (preserving this pack's **GPL-3.0** license). At runtime, the node checks `NODE_CLASS_MAPPINGS` via `GET /h3_context_chain/codecopsd_status` and automatically disables the UI controls when the official [`Kiteretsu77/CodecOPSD`](https://github.com/Kiteretsu77/CodecOPSD) nodes are not installed.
+  * When installed and enabled, Pass 1 delegates Ref2VA encoding and LoRA patching dynamically to the official CodecOPSD nodes, while Pass 2 cleanly runs on the unpatched base model without pruned `minimax_refs`.
+
 ---
 
 ## Included Workflows
