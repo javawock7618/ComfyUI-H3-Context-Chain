@@ -1546,16 +1546,22 @@ class ComfyUIH3ContextChain:
         _register_h3cc_routes()
 
         # Check optional CodecOPSD availability when requested
+        # Auto-disable CodecOPSD in chained-ccw mode (pruned refs + fixed overlap anchor degrades ref/prompt adherence)
         use_opsd = False
         opsd_cond_key = None
         if bool(enable_codecopsd):
-            opsd_cond_key, opsd_lora_key = _find_codecopsd_nodes()
-            if opsd_cond_key and opsd_lora_key:
-                use_opsd = True
-            else:
-                logging.warning(
-                    "[H3-Context-Chain] enable_codecopsd=True but official ComfyUI-CodecOPSD nodes were not found; falling back to standard Ref2VA."
+            if str(fuse_method) == "chained-ccw":
+                logging.info(
+                    "[H3-Context-Chain] CodecOPSD is automatically disabled when fuse_method='chained-ccw' to preserve reference fidelity and prompt adherence."
                 )
+            else:
+                opsd_cond_key, opsd_lora_key = _find_codecopsd_nodes()
+                if opsd_cond_key and opsd_lora_key:
+                    use_opsd = True
+                else:
+                    logging.warning(
+                        "[H3-Context-Chain] enable_codecopsd=True but official ComfyUI-CodecOPSD nodes were not found; falling back to standard Ref2VA."
+                    )
 
         # Build content-addressed cache key for Ref2VA + CLIP conditioning
         has_ref_video = any(kwargs.get(f"ref_video_{idx}") is not None for idx in range(1, 4))

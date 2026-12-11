@@ -2849,17 +2849,21 @@ function setupContextConditioningUI(node) {
             if (document.activeElement !== numUpDen.inp) numUpDen.inp.value = numUpDen.fmt(Number(wUpDenoise?.value ?? 0.30));
 
             const opsdAvail = Boolean(_h3ccOpsdStatus.available);
-            const opsdOn = opsdAvail && Boolean(wEnOpsd?.value);
-            chkOpsd.checked = Boolean(wEnOpsd?.value);
-            chkOpsd.disabled = !opsdAvail;
-            rOpsdEn.classList.toggle("disabled", !opsdAvail);
-            rOpsdEn.title = opsdAvail
-                ? "Enable optional ComfyUI-CodecOPSD bridge for faster Ref2VA Pass 1 denoising"
-                : "Official ComfyUI-CodecOPSD not detected (install Kiteretsu77/CodecOPSD to enable)";
-            const opsdLoraDisabled = !opsdAvail || !opsdOn;
+            const opsdBlockedByCcw = p1FuseVal === "chained-ccw";
+            const opsdUsable = opsdAvail && !opsdBlockedByCcw;
+            const opsdOn = opsdUsable && Boolean(wEnOpsd?.value);
+            chkOpsd.checked = opsdOn;
+            chkOpsd.disabled = !opsdUsable;
+            rOpsdEn.classList.toggle("disabled", !opsdUsable);
+            rOpsdEn.title = !opsdAvail
+                ? "Official ComfyUI-CodecOPSD not detected (install Kiteretsu77/CodecOPSD to enable)"
+                : opsdBlockedByCcw
+                    ? "Automatically disabled when Fuse = chained-ccw (switch Fuse to 'none' or native mode to enable CodecOPSD)"
+                    : "Enable optional ComfyUI-CodecOPSD bridge for faster Ref2VA Pass 1 denoising";
+            const opsdLoraDisabled = !opsdUsable || !opsdOn;
             selOpsdLora.disabled = opsdLoraDisabled;
-            rOpsdLora.classList.toggle("disabled", !opsdAvail);
-            rOpsdLora.classList.toggle("dimmed", opsdAvail && !opsdOn);
+            rOpsdLora.classList.toggle("disabled", !opsdUsable);
+            rOpsdLora.classList.toggle("dimmed", opsdUsable && !opsdOn);
             if (wOpsdLora?.value != null && selOpsdLora.value !== String(wOpsdLora.value)) {
                 selOpsdLora.value = String(wOpsdLora.value);
             }
