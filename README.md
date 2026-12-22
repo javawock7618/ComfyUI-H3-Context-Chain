@@ -99,6 +99,12 @@ A drop-in **`MODEL -> MODEL`** replacement for ComfyUI's native `MiniMaxH3Contex
 
 ---
 
+### 6. v0.3.2 Video Tensor Memory Management & Stability
+* **Chunked Reference Video Resizing & Pre-Allocated Buffers**: Resizes `ref_video_1..3` in memory-bounded 64-frame chunks into pre-allocated `torch.empty` buffers (without mutating upstream tensors), preventing RAM spikes on long reference clips.
+* **Phase-Boundary Cleanup**: Releases intermediate tensors and temporary cloned `ModelPatcher` objects cleanly with `del` + `gc.collect()` across Pass 1, Pass 2, and VAE Decode boundaries.
+
+---
+
 ## Included Workflows
 
 * `workflows/ComfyUI-H3-Context-Chain.json` — All-in-One workflow example.

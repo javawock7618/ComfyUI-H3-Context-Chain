@@ -389,6 +389,35 @@ def _lru_put(cache: OrderedDict, key, value, max_size: int):
         cache.popitem(last=False)
 
 
+def _get_total_vram_gb() -> float:
+    try:
+        if torch.cuda.is_available():
+            dev = comfy.model_management.get_torch_device()
+            return float(torch.cuda.get_device_properties(dev).total_memory) / float(1024 ** 3)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _calc_pass2_vram_cap_frames(up_w: int, up_h: int) -> int:
+    """Return recommended max Pass 2 window length in frames for <=25GB GPUs (0 = no cap)."""
+    vram_gb = _get_total_vram_gb()
+    if vram_gb <= 0.0 or vram_gb > 25.0:
+        return 0
+    mp = (float(up_w) * float(up_h)) / 1_000_000.0
+    if vram_gb <= 18.0:
+        if mp >= 1.80:
+            return 73
+        if mp >= 1.20:
+            return 90
+    else:
+        if mp >= 1.80:
+            return 90
+        if mp >= 1.20:
+            return 107
+    return 0
+
+
 def _maybe_soft_empty_cache(force: bool = False, min_free_gb: float = 2.5):
     """Flush CUDA allocator cache only when forced or when free VRAM drops below threshold."""
     if force:
@@ -1741,19 +1770,31 @@ class ComfyUIH3ContextChain:
                 if vw * vh < cw * ch:
                     cw = max(CANVAS_MULTIPLE, round(vw / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
                     ch = max(CANVAS_MULTIPLE, round(vh / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-                frames = _resize(trimmed_video, cw, ch, "disabled")
+                # Resize in 64-frame chunks into a single preallocated buffer to avoid full-clip RAM spikes
+                if vh == ch and vw == cw and trimmed_video.shape[-1] == 3:
+                    frames = trimmed_video
+                elif n_in <= 64:
+                    frames = _resize(trimmed_video, cw, ch, "disabled")
+                else:
+                    frames = torch.empty((n_in, ch, cw, 3), dtype=trimmed_video.dtype, device=trimmed_video.device)
+                    for r_pos in range(0, n_in, 64):
+                        r_end = min(n_in, r_pos + 64)
+                        frames[r_pos:r_end].copy_(_resize(trimmed_video[r_pos:r_end], cw, ch, "disabled"))
                 if soundtrack is not None:
                     ref_items.append({"type": "audio"})
                 sample_idx = list(range(0, frames.shape[0], FPS // 2))
-                qwen_frames = frames[sample_idx]
+                qwen_frames = frames[sample_idx].clone()
                 ref_items.append({
                     "type": "video",
                     "data": qwen_frames,
                     "timestamps": [i / 2.0 for i in range(len(sample_idx))],
                 })
                 if vae_video is None:
+                    del frames, trimmed_video
                     continue
                 z = vae_video.encode(frames)
+                del frames, trimmed_video
+                gc.collect()
                 audio_latent, ref_audio_t = (None, 0)
                 if soundtrack is not None and vae_audio is not None:
                     audio_latent, ref_audio_t = _encode_ref_audio(vae_audio, soundtrack)
@@ -1927,9 +1968,41 @@ class ComfyUIH3ContextChain:
             if sigmas_p2.numel() > 1:
                 raw_p2_fuse = str(upscale_fuse_method or "same").strip()
                 p2_fuse = str(fuse_method) if raw_p2_fuse in ("", "same", "None") else raw_p2_fuse
+                p2_ctx_len = aligned_ctx_len
+                p2_ctx_ov = aligned_ctx_ov
+                p2_ctx_len_lat = ctx_len_lat
+                p2_ctx_ov_lat = ctx_ov_lat
+
+                p2_vram_cap = _calc_pass2_vram_cap_frames(up_w, up_h)
+                if p2_vram_cap > 0 and aligned_frames > p2_vram_cap:
+                    if p2_fuse == "none" and raw_p2_fuse in ("", "same", "None"):
+                        p2_fuse = "chained-ccw"
+                        p2_ctx_len = p2_vram_cap
+                        p2_ctx_ov = min(aligned_ctx_ov, max(5, p2_ctx_len - 17))
+                        logging.info(
+                            "[H3-Context-Chain] Pass 2 VRAM guard: switched 'same(none)' -> 'chained-ccw' "
+                            "(len=%df, ov=%df) for %dx%d (%df).",
+                            p2_ctx_len, p2_ctx_ov, up_w, up_h, aligned_frames,
+                        )
+                    elif p2_fuse != "none" and p2_ctx_len > p2_vram_cap:
+                        p2_ctx_len = p2_vram_cap
+                        p2_ctx_ov = min(aligned_ctx_ov, max(5, p2_ctx_len - 17))
+                        logging.info(
+                            "[H3-Context-Chain] Pass 2 VRAM guard: capped context_length %d -> %df (ov=%df) for %dx%d.",
+                            aligned_ctx_len, p2_ctx_len, p2_ctx_ov, up_w, up_h,
+                        )
+                    p2_info = compute_h3_static_windows(aligned_frames, p2_ctx_len, p2_ctx_ov)
+                    p2_ctx_len = p2_info["aligned_ctx_len"]
+                    p2_ctx_ov = p2_info["aligned_ctx_ov"]
+                    p2_ctx_len_lat = p2_info["ctx_len_lat"]
+                    p2_ctx_ov_lat = p2_info["ctx_ov_lat"]
+                    p2_windows_len = len(p2_info["windows"])
+                else:
+                    p2_windows_len = len(info["windows"])
+
                 p2_use_none = p2_fuse == "none"
                 p2_use_ccw = p2_fuse == "chained-ccw"
-                p2_num_windows = 1 if p2_use_none else len(info["windows"])
+                p2_num_windows = 1 if p2_use_none else p2_windows_len
 
                 # Strip minimax_refs in Pass 2 when requested (or when Pass 1 used CodecOPSD pruned refs on base model)
                 if bool(strip_refs_pass2) or use_opsd:
@@ -1958,8 +2031,8 @@ class ComfyUIH3ContextChain:
                         base_seed=int(noise_seed),
                         sampler=sampler,
                         sigmas=sigmas_p2,
-                        context_length=aligned_ctx_len,
-                        context_overlap=aligned_ctx_ov,
+                        context_length=p2_ctx_len,
+                        context_overlap=p2_ctx_ov,
                         anchor_strength=float(anchor_strength),
                         audio_anchor_strength=float(audio_anchor_strength),
                         audio_crossfade=int(audio_crossfade),
@@ -1980,8 +2053,8 @@ class ComfyUIH3ContextChain:
                         base_seed=int(noise_seed),
                         sampler=sampler,
                         sigmas=sigmas_p2,
-                        ctx_len_lat=ctx_len_lat,
-                        ctx_ov_lat=ctx_ov_lat,
+                        ctx_len_lat=p2_ctx_len_lat,
+                        ctx_ov_lat=p2_ctx_ov_lat,
                         fuse_method=p2_fuse,
                         freenoise=bool(freenoise),
                         driven_audio_mode=bool(use_driven_audio),
@@ -2039,6 +2112,7 @@ class ComfyUIH3ContextChain:
         else:
             audio_out = _make_silent_audio(target_audio_sec)
         del p1_a_cpu
+        gc.collect()
 
         # 6. VideoDeflicker (90% -> 98%) — skipped cleanly if disabled or optical_flow_model unconnected
         do_deflicker = bool(enable_deflicker) and (optical_flow_model is not None) and float(deflicker_strength) > 0.0
