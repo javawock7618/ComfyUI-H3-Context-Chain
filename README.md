@@ -97,11 +97,10 @@ A drop-in **`MODEL -> MODEL`** replacement for ComfyUI's native `MiniMaxH3Contex
   * Zero CodecOPSD source code is bundled (preserving this pack's **GPL-3.0** license). At runtime, the node checks `NODE_CLASS_MAPPINGS` via `GET /h3_context_chain/codecopsd_status` and automatically disables the UI controls when the official [`Kiteretsu77/CodecOPSD`](https://github.com/Kiteretsu77/CodecOPSD) nodes are not installed.
   * When installed and enabled, Pass 1 delegates Ref2VA encoding and LoRA patching dynamically to the official CodecOPSD nodes, while Pass 2 cleanly runs on the unpatched base model without pruned `minimax_refs`.
 
----
-
-### 6. v0.3.2 Video Tensor Memory Management & Stability
-* **Chunked Reference Video Resizing & Pre-Allocated Buffers**: Resizes `ref_video_1..3` in memory-bounded 64-frame chunks into pre-allocated `torch.empty` buffers (without mutating upstream tensors), preventing RAM spikes on long reference clips.
-* **Phase-Boundary Cleanup**: Releases intermediate tensors and temporary cloned `ModelPatcher` objects cleanly with `del` + `gc.collect()` across Pass 1, Pass 2, and VAE Decode boundaries.
+### 6. v0.3.1 – v0.3.3 Updates
+* **v0.3.1 — Auto-Disable CodecOPSD in `chained-ccw` Mode**: Automatically disables CodecOPSD (both backend execution and UI controls) when `Fuse = chained-ccw` to prevent pruned reference tokens from losing against fixed overlap anchors.
+* **v0.3.2 — Pass 2 VRAM Guard (`<= 25 GB` GPUs) & Chunked Video Resizing**: Adds automatic Pass 2 `context_length` capping for 16 GB (`73f` / `90f`) and 24 GB (`90f` / `107f`) GPUs at high resolutions (`>= 1.2 MP`), switches `Up Fuse = same(none)` to `chained-ccw` during Pass 2 when needed, resizes `ref_video` in 64-frame chunks into a preallocated buffer, and runs `gc.collect()` after audio decode release.
+* **v0.3.3 — Proportional Overlap Scaling in Pass 2 VRAM Guard**: Fixes excessive window fragmentation (e.g., 36 windows on 28s FHD with `175/73` settings) caused by capping `context_length` to `90f` while leaving `context_overlap` at `73f`. Introduces `_calc_pass2_guard_overlap()` to cap overlap to ~1/3 of the guarded window length on H3's `17k + 5` grid (`73f -> 22f`, `90f -> 22f`, `107f -> 39f`, `124f -> 39f`), cutting 28s FHD Pass 2 from 36 windows down to 10 windows on 24 GB GPUs (13 windows on 16 GB GPUs).
 
 ---
 

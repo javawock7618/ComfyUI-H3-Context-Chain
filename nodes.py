@@ -418,6 +418,19 @@ def _calc_pass2_vram_cap_frames(up_w: int, up_h: int) -> int:
     return 0
 
 
+def _calc_pass2_guard_overlap(ctx_len_frames: int, orig_ov_frames: int) -> int:
+    """Compute a safe H3-grid overlap when Pass 2 VRAM guard shrinks or enables windowing.
+    Caps overlap to ~1/3 of ctx_len (e.g. 73f->22f, 90f->22f, 107f->39f, 124f->39f)
+    so stride stays >= 15-20 latents and prevents excessive window fragmentation."""
+    aligned_len = align_frame_count(max(22, int(ctx_len_frames)))
+    k_len = max(1, (aligned_len - 5) // 17)
+    max_ov_k = max(1, k_len // 3)
+    if max_ov_k >= k_len:
+        max_ov_k = max(0, k_len - 1)
+    max_ov_frames = max_ov_k * 17 + 5
+    return min(align_frame_count(max(5, int(orig_ov_frames))), max_ov_frames)
+
+
 def _maybe_soft_empty_cache(force: bool = False, min_free_gb: float = 2.5):
     """Flush CUDA allocator cache only when forced or when free VRAM drops below threshold."""
     if force:
@@ -1978,18 +1991,19 @@ class ComfyUIH3ContextChain:
                     if p2_fuse == "none" and raw_p2_fuse in ("", "same", "None"):
                         p2_fuse = "chained-ccw"
                         p2_ctx_len = p2_vram_cap
-                        p2_ctx_ov = min(aligned_ctx_ov, max(5, p2_ctx_len - 17))
+                        p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
                         logging.info(
                             "[H3-Context-Chain] Pass 2 VRAM guard: switched 'same(none)' -> 'chained-ccw' "
-                            "(len=%df, ov=%df) for %dx%d (%df).",
-                            p2_ctx_len, p2_ctx_ov, up_w, up_h, aligned_frames,
+                            "(len=%df, ov=%d->%df) for %dx%d (%df).",
+                            p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h, aligned_frames,
                         )
                     elif p2_fuse != "none" and p2_ctx_len > p2_vram_cap:
                         p2_ctx_len = p2_vram_cap
-                        p2_ctx_ov = min(aligned_ctx_ov, max(5, p2_ctx_len - 17))
+                        p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
                         logging.info(
-                            "[H3-Context-Chain] Pass 2 VRAM guard: capped context_length %d -> %df (ov=%df) for %dx%d.",
-                            aligned_ctx_len, p2_ctx_len, p2_ctx_ov, up_w, up_h,
+                            "[H3-Context-Chain] Pass 2 VRAM guard: capped context_length %d -> %df "
+                            "(ov %d -> %df) for %dx%d.",
+                            aligned_ctx_len, p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h,
                         )
                     p2_info = compute_h3_static_windows(aligned_frames, p2_ctx_len, p2_ctx_ov)
                     p2_ctx_len = p2_info["aligned_ctx_len"]
