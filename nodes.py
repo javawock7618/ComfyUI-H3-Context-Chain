@@ -9,6 +9,7 @@ conditionings (Global Prompt + Window[i] Prompt) for use with
 """
 
 from collections import OrderedDict
+import copy
 import gc
 import hashlib
 import inspect
@@ -38,6 +39,9 @@ try:
 except Exception:
     PromptServer = None
     _aiohttp_web = None
+
+
+_REFINE_MAX_SHIFT = 5.0
 
 
 def _send_h3cc_progress(node_id, stage: str, progress: float, active_window: int = -1, total_windows: int = 0):
@@ -313,6 +317,76 @@ def _calculate_sigmas(model, scheduler: str, steps: int, denoise: float = 1.0):
     return sigmas[-(steps + 1):]
 
 
+def _clamp_h3_refine_shift(model, max_shift: float = _REFINE_MAX_SHIFT):
+    """Automatically clamp high video sigma shift (e.g. 12.0 used for Pass 1 full generation)
+    down to a refine-safe value on a cloned model for low-denoise Pass 2 refinement so background
+    details are not excessively re-noised/redrawn across windows. Does not mutate upstream model."""
+    ms = None
+    try:
+        if hasattr(model, "get_model_object"):
+            ms = model.get_model_object("model_sampling")
+    except Exception:
+        ms = None
+    if ms is None:
+        ms = getattr(getattr(model, "model", None), "model_sampling", None)
+
+    cur_shift = getattr(ms, "shift", None)
+    if cur_shift is None:
+        return model, None, None
+    try:
+        cur_shift_f = float(cur_shift)
+    except Exception:
+        return model, None, None
+
+    if cur_shift_f <= float(max_shift) + 1e-6:
+        return model, cur_shift_f, cur_shift_f
+
+    cur_audio_shift = getattr(ms, "audio_shift", 3.0)
+    try:
+        cur_audio_shift_f = float(cur_audio_shift) if cur_audio_shift is not None else 3.0
+    except Exception:
+        cur_audio_shift_f = 3.0
+
+    # Prefer ComfyUI's native MiniMaxH3SigmaShift node when available
+    if "MiniMaxH3SigmaShift" in getattr(nodes, "NODE_CLASS_MAPPINGS", {}):
+        try:
+            res = _call_comfy_node(
+                "MiniMaxH3SigmaShift",
+                model=model,
+                shift_video=float(max_shift),
+                shift_audio=cur_audio_shift_f,
+            )
+            shifted = res[0] if isinstance(res, (list, tuple)) and len(res) > 0 else res
+            chk_ms = shifted.get_model_object("model_sampling") if hasattr(shifted, "get_model_object") else None
+            chk_sh = getattr(chk_ms, "shift", None)
+            if chk_sh is not None and float(chk_sh) <= float(max_shift) + 1e-4:
+                return shifted, float(chk_sh), cur_shift_f
+            logging.info("[H3-Context-Chain] MiniMaxH3SigmaShift did not lower shift (%s); patching model_sampling directly.", chk_sh)
+        except Exception as exc:
+            logging.info("[H3-Context-Chain] MiniMaxH3SigmaShift fallback (%s); patching model_sampling directly.", exc)
+
+    # Direct safe fallback: clone model and patch a deep-copied model_sampling
+    try:
+        m = model.clone()
+        ms_copy = copy.deepcopy(ms)
+        if hasattr(ms_copy, "set_parameters"):
+            try:
+                sig = inspect.signature(ms_copy.set_parameters)
+                kw = {"shift": float(max_shift)}
+                if "audio_shift" in sig.parameters:
+                    kw["audio_shift"] = cur_audio_shift_f
+                ms_copy.set_parameters(**kw)
+            except Exception:
+                ms_copy.shift = float(max_shift)
+        else:
+            ms_copy.shift = float(max_shift)
+        m.add_object_patch("model_sampling", ms_copy)
+        return m, float(max_shift), cur_shift_f
+    except Exception as exc:
+        logging.warning("[H3-Context-Chain] Auto shift clamp skipped: %s", exc)
+        return model, cur_shift_f, cur_shift_f
+
+
 def _sanitize_audio(audio_dict):
     """Ensure decoded audio waveform contains no NaN/Inf so AAC encoding never fails."""
     if not isinstance(audio_dict, dict) or "waveform" not in audio_dict:
@@ -361,18 +435,27 @@ def _fingerprint_audio(audio_dict) -> str:
     return f"{sr}:{_fingerprint_tensor(audio_dict.get('waveform'))}"
 
 
-def _move_structure_to_cpu(obj):
-    """Recursively detach and move tensors to CPU so cached entries never pin GPU VRAM."""
+def _move_structure_to_cpu(obj, _memo=None):
+    """Recursively detach and move tensors to CPU with reference deduplication so shared
+    minimax_refs across windows are not duplicated in RAM or disk cache."""
+    if _memo is None:
+        _memo = {}
     if isinstance(obj, torch.Tensor):
-        return obj.detach().to("cpu")
+        oid = id(obj)
+        if oid not in _memo:
+            _memo[oid] = obj.detach().to("cpu")
+        return _memo[oid]
     if isinstance(obj, comfy.nested_tensor.NestedTensor):
-        return comfy.nested_tensor.NestedTensor(tuple(_move_structure_to_cpu(x) for x in obj.unbind()))
+        oid = id(obj)
+        if oid not in _memo:
+            _memo[oid] = comfy.nested_tensor.NestedTensor(tuple(_move_structure_to_cpu(x, _memo) for x in obj.unbind()))
+        return _memo[oid]
     if isinstance(obj, dict):
-        return {k: _move_structure_to_cpu(v) for k, v in obj.items()}
+        return {k: _move_structure_to_cpu(v, _memo) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [_move_structure_to_cpu(v) for v in obj]
+        return [_move_structure_to_cpu(v, _memo) for v in obj]
     if isinstance(obj, tuple):
-        return tuple(_move_structure_to_cpu(v) for v in obj)
+        return tuple(_move_structure_to_cpu(v, _memo) for v in obj)
     return obj
 
 
@@ -445,6 +528,20 @@ def _maybe_soft_empty_cache(force: bool = False, min_free_gb: float = 2.5):
     except Exception:
         pass
     comfy.model_management.soft_empty_cache()
+
+
+def _unload_models_for_phase(phase_label: str):
+    """Unload staged models (e.g. Qwen3-VL after a cache-miss encode, or DiT before FHD VAE decode)
+    to prevent Dynamic VRAM staging from spilling into shared GPU memory / system RAM."""
+    try:
+        unload_fn = getattr(comfy.model_management, "unload_all_models", None)
+        if callable(unload_fn):
+            unload_fn()
+            logging.info("[H3-Context-Chain] Unloaded staged models at phase boundary (%s).", phase_label)
+    except Exception as e:
+        logging.debug("[H3-Context-Chain] Model unload skipped (%s): %s", phase_label, e)
+    gc.collect()
+    _maybe_soft_empty_cache(force=True)
 
 
 def _check_interrupted():
@@ -933,6 +1030,36 @@ def _make_silent_audio(target_sec: float, sample_rate: int = 32000):
     return {"waveform": torch.zeros((1, 2, tgt_samples), dtype=torch.float32), "sample_rate": int(sample_rate)}
 
 
+def _select_ccw_cond_index(
+    win_idx: int,
+    num_windows: int,
+    num_conds: int,
+    s_lat: int,
+    e_lat: int,
+    total_lat: int,
+    cond_windows=None,
+) -> int:
+    """Map a CCW window to the best-aligned conditioning index using temporal center matching
+    (aligns to Pass 1 window centers when provided, or native center-ratio region splitting otherwise)."""
+    if num_conds <= 1:
+        return 0
+    if num_conds == num_windows:
+        return min(num_conds - 1, max(0, int(win_idx)))
+    win_center = 0.5 * (float(s_lat) + float(e_lat))
+    if cond_windows and len(cond_windows) == num_conds:
+        best_idx = 0
+        best_dist = float("inf")
+        for ci, (cs, ce) in enumerate(cond_windows):
+            c_center = 0.5 * (float(cs) + float(ce))
+            dist = abs(win_center - c_center)
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = ci
+        return best_idx
+    center_ratio = win_center / float(max(1, int(total_lat)))
+    return min(num_conds - 1, max(0, int(center_ratio * num_conds)))
+
+
 def _run_chained_ccw_pass(
     model,
     conditioning,
@@ -952,6 +1079,7 @@ def _run_chained_ccw_pass(
     prog_end: float = 0.58,
     driven_audio_mode: bool = False,
     driven_audio_strength: float = 1.0,
+    cond_windows=None,
 ):
     """Sequential Chained Context Windows pass (no video overlap averaging, 1-window VRAM)."""
     import comfy.sample
@@ -1039,10 +1167,16 @@ def _run_chained_ccw_pass(
 
             if num_conds == 0:
                 win_cond = conditioning
-            elif num_conds == num_windows:
-                win_cond = [conditioning[i]]
             else:
-                c_idx = min(num_conds - 1, int(round(i * (num_conds - 1) / max(1, num_windows - 1))))
+                c_idx = _select_ccw_cond_index(
+                    win_idx=i,
+                    num_windows=num_windows,
+                    num_conds=num_conds,
+                    s_lat=s_lat,
+                    e_lat=e_lat,
+                    total_lat=total_lat,
+                    cond_windows=cond_windows,
+                )
                 win_cond = [conditioning[c_idx]]
 
             _reset_step_cache_options(m)
@@ -1396,7 +1530,7 @@ class ComfyUIH3ContextChain:
                 }),
                 "upscale_fuse_method": (p2_fuse_list, {
                     "default": "same",
-                    "tooltip": "Pass 2 (Latent Upscale) context window mode. 'same' follows fuse_method; select 'chained-ccw' or a native mode to split Pass 2 even when Pass 1 uses 'none'.",
+                    "tooltip": "Pass 2 (Latent Upscale) context window mode. 'same' follows fuse_method; select 'chained-ccw' or 'pyramid' (FreeNoise OFF) for seam-free static backgrounds.",
                 }),
                 "strip_refs_pass2": ("BOOLEAN", {
                     "default": True,
@@ -1643,6 +1777,7 @@ class ComfyUIH3ContextChain:
             list(aud_fps),
         ]) if bool(enable_disk_cache) else None
 
+        ran_conditioning_encode = False
         cached_cond = _H3CC_COND_CACHE.get(cond_cache_key)
         if cached_cond is not None:
             _H3CC_COND_CACHE.move_to_end(cond_cache_key)
@@ -1656,6 +1791,7 @@ class ComfyUIH3ContextChain:
             logging.info("[H3-Context-Chain] Conditioning & Ref2VA DISK cache HIT (%s, %d windows).", stable_disk_key[:10], num_windows)
         elif use_opsd:
             # Optional CodecOPSD Conditioning path (delegates to official installed node)
+            ran_conditioning_encode = True
             opsd_imgs = [kwargs.get(f"ref_image_{idx}") for idx in range(1, 10) if kwargs.get(f"ref_image_{idx}") is not None]
             opsd_vids = []
             opsd_vauds = []
@@ -1737,6 +1873,7 @@ class ComfyUIH3ContextChain:
             combined_cond = None
 
         if combined_cond is None:
+            ran_conditioning_encode = True
             ref_items = []
             ref_blocks = []
 
@@ -1859,6 +1996,11 @@ class ComfyUIH3ContextChain:
                 _disk_cache_put(stable_disk_key, cond_cpu)
             del ref_items, ref_blocks, prompt_cache
 
+        # Unload Qwen3-VL / VAE staged models only on cache MISS so shared GPU memory does not
+        # stay pinned at ~15-22GB during Pass 1 DiT loading (cache HITs keep DiT warm in VRAM).
+        if ran_conditioning_encode:
+            _unload_models_for_phase("Conditioning -> Pass 1")
+
         # 3. Pass 1 Sampling (20% -> 58%)
         _check_interrupted()
         p1_model = model
@@ -1909,6 +2051,7 @@ class ComfyUIH3ContextChain:
                     prog_end=0.58,
                     driven_audio_mode=bool(use_driven_audio),
                     driven_audio_strength=float(audio_driven_strength),
+                    cond_windows=windows,
                 )
             else:
                 _send_h3cc_progress(unique_id, "Sampling...", 0.25, -1, num_windows)
@@ -1977,114 +2120,128 @@ class ComfyUIH3ContextChain:
                 up_av_latent = {"samples": up_v_tensor}
 
             _check_interrupted()
-            sigmas_p2 = _calculate_sigmas(model, scheduler, int(upscale_steps), float(upscale_denoise))
-            if sigmas_p2.numel() > 1:
-                raw_p2_fuse = str(upscale_fuse_method or "same").strip()
-                p2_fuse = str(fuse_method) if raw_p2_fuse in ("", "same", "None") else raw_p2_fuse
-                p2_ctx_len = aligned_ctx_len
-                p2_ctx_ov = aligned_ctx_ov
-                p2_ctx_len_lat = ctx_len_lat
-                p2_ctx_ov_lat = ctx_ov_lat
-
-                p2_vram_cap = _calc_pass2_vram_cap_frames(up_w, up_h)
-                if p2_vram_cap > 0 and aligned_frames > p2_vram_cap:
-                    if p2_fuse == "none" and raw_p2_fuse in ("", "same", "None"):
-                        p2_fuse = "chained-ccw"
-                        p2_ctx_len = p2_vram_cap
-                        p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
+            p2_model = model
+            try:
+                if float(upscale_denoise) < 0.85:
+                    p2_model, applied_sh2, orig_sh2 = _clamp_h3_refine_shift(model, _REFINE_MAX_SHIFT)
+                    if orig_sh2 is not None and applied_sh2 is not None and orig_sh2 > applied_sh2 + 1e-3:
                         logging.info(
-                            "[H3-Context-Chain] Pass 2 VRAM guard: switched 'same(none)' -> 'chained-ccw' "
-                            "(len=%df, ov=%d->%df) for %dx%d (%df).",
-                            p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h, aligned_frames,
+                            "[H3-Context-Chain] Auto-clamped video shift for Pass 2 refine (denoise=%.2f): %.1f -> %.1f",
+                            float(upscale_denoise), orig_sh2, applied_sh2,
                         )
-                    elif p2_fuse != "none" and p2_ctx_len > p2_vram_cap:
-                        p2_ctx_len = p2_vram_cap
-                        p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
-                        logging.info(
-                            "[H3-Context-Chain] Pass 2 VRAM guard: capped context_length %d -> %df "
-                            "(ov %d -> %df) for %dx%d.",
-                            aligned_ctx_len, p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h,
+
+                sigmas_p2 = _calculate_sigmas(p2_model, scheduler, int(upscale_steps), float(upscale_denoise))
+                if sigmas_p2.numel() > 1:
+                    raw_p2_fuse = str(upscale_fuse_method or "same").strip()
+                    p2_fuse = str(fuse_method) if raw_p2_fuse in ("", "same", "None") else raw_p2_fuse
+                    p2_ctx_len = aligned_ctx_len
+                    p2_ctx_ov = aligned_ctx_ov
+                    p2_ctx_len_lat = ctx_len_lat
+                    p2_ctx_ov_lat = ctx_ov_lat
+
+                    p2_vram_cap = _calc_pass2_vram_cap_frames(up_w, up_h)
+                    if p2_vram_cap > 0 and aligned_frames > p2_vram_cap:
+                        if p2_fuse == "none" and raw_p2_fuse in ("", "same", "None"):
+                            p2_fuse = "chained-ccw"
+                            p2_ctx_len = p2_vram_cap
+                            p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
+                            logging.info(
+                                "[H3-Context-Chain] Pass 2 VRAM guard: switched 'same(none)' -> 'chained-ccw' "
+                                "(len=%df, ov=%d->%df) for %dx%d (%df).",
+                                p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h, aligned_frames,
+                            )
+                        elif p2_fuse != "none" and p2_ctx_len > p2_vram_cap:
+                            p2_ctx_len = p2_vram_cap
+                            p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
+                            logging.info(
+                                "[H3-Context-Chain] Pass 2 VRAM guard: capped context_length %d -> %df "
+                                "(ov %d -> %df) for %dx%d.",
+                                aligned_ctx_len, p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h,
+                            )
+                        p2_info = compute_h3_static_windows(aligned_frames, p2_ctx_len, p2_ctx_ov)
+                        p2_ctx_len = p2_info["aligned_ctx_len"]
+                        p2_ctx_ov = p2_info["aligned_ctx_ov"]
+                        p2_ctx_len_lat = p2_info["ctx_len_lat"]
+                        p2_ctx_ov_lat = p2_info["ctx_ov_lat"]
+                        p2_windows_len = len(p2_info["windows"])
+                    else:
+                        p2_windows_len = len(info["windows"])
+
+                    p2_use_none = p2_fuse == "none"
+                    p2_use_ccw = p2_fuse == "chained-ccw"
+                    p2_num_windows = 1 if p2_use_none else p2_windows_len
+
+                    # Strip minimax_refs in Pass 2 when requested (or when Pass 1 used CodecOPSD pruned refs on base model)
+                    if bool(strip_refs_pass2) or use_opsd:
+                        p2_cond = _strip_minimax_refs(combined_cond)
+                        logging.info("[H3-Context-Chain] Pass 2 running without minimax_refs (strip_refs_pass2=%s, codecopsd=%s).", bool(strip_refs_pass2), use_opsd)
+                    else:
+                        p2_cond = combined_cond
+
+                    if p2_use_none:
+                        _send_h3cc_progress(unique_id, "Upscaling (Single)...", 0.65, 0, 1)
+                        pass2_latent = _run_single_pass(
+                            model=p2_model,
+                            conditioning=p2_cond,
+                            latent_image=up_av_latent,
+                            base_seed=int(noise_seed),
+                            sampler=sampler,
+                            sigmas=sigmas_p2,
+                            driven_audio_mode=bool(use_driven_audio),
+                            driven_audio_strength=float(audio_driven_strength),
                         )
-                    p2_info = compute_h3_static_windows(aligned_frames, p2_ctx_len, p2_ctx_ov)
-                    p2_ctx_len = p2_info["aligned_ctx_len"]
-                    p2_ctx_ov = p2_info["aligned_ctx_ov"]
-                    p2_ctx_len_lat = p2_info["ctx_len_lat"]
-                    p2_ctx_ov_lat = p2_info["ctx_ov_lat"]
-                    p2_windows_len = len(p2_info["windows"])
+                    elif p2_use_ccw:
+                        pass2_latent = _run_chained_ccw_pass(
+                            model=p2_model,
+                            conditioning=p2_cond,
+                            latent_image=up_av_latent,
+                            base_seed=int(noise_seed),
+                            sampler=sampler,
+                            sigmas=sigmas_p2,
+                            context_length=p2_ctx_len,
+                            context_overlap=p2_ctx_ov,
+                            anchor_strength=float(anchor_strength),
+                            audio_anchor_strength=float(audio_anchor_strength),
+                            audio_crossfade=int(audio_crossfade),
+                            seed_offset_per_window=bool(seed_offset_per_window),
+                            unique_id=unique_id,
+                            stage_prefix="Upscaling",
+                            prog_start=0.62,
+                            prog_end=0.80,
+                            driven_audio_mode=bool(use_driven_audio),
+                            driven_audio_strength=float(audio_driven_strength),
+                            cond_windows=windows,
+                        )
+                    else:
+                        _send_h3cc_progress(unique_id, "Upscaling...", 0.65, -1, p2_num_windows)
+                        pass2_latent = _run_native_cw_pass(
+                            model=p2_model,
+                            conditioning=p2_cond,
+                            latent_image=up_av_latent,
+                            base_seed=int(noise_seed),
+                            sampler=sampler,
+                            sigmas=sigmas_p2,
+                            ctx_len_lat=p2_ctx_len_lat,
+                            ctx_ov_lat=p2_ctx_ov_lat,
+                            fuse_method=p2_fuse,
+                            freenoise=bool(freenoise),
+                            driven_audio_mode=bool(use_driven_audio),
+                            driven_audio_strength=float(audio_driven_strength),
+                        )
+                    del p2_cond
+                    p2_s = pass2_latent["samples"]
+                    video_tensor_for_decode = p2_s.unbind()[0] if isinstance(p2_s, comfy.nested_tensor.NestedTensor) else p2_s
+                    del pass2_latent, p2_s, up_av_latent, up_v_tensor
                 else:
-                    p2_windows_len = len(info["windows"])
-
-                p2_use_none = p2_fuse == "none"
-                p2_use_ccw = p2_fuse == "chained-ccw"
-                p2_num_windows = 1 if p2_use_none else p2_windows_len
-
-                # Strip minimax_refs in Pass 2 when requested (or when Pass 1 used CodecOPSD pruned refs on base model)
-                if bool(strip_refs_pass2) or use_opsd:
-                    p2_cond = _strip_minimax_refs(combined_cond)
-                    logging.info("[H3-Context-Chain] Pass 2 running without minimax_refs (strip_refs_pass2=%s, codecopsd=%s).", bool(strip_refs_pass2), use_opsd)
-                else:
-                    p2_cond = combined_cond
-
-                if p2_use_none:
-                    _send_h3cc_progress(unique_id, "Upscaling (Single)...", 0.65, 0, 1)
-                    pass2_latent = _run_single_pass(
-                        model=model,
-                        conditioning=p2_cond,
-                        latent_image=up_av_latent,
-                        base_seed=int(noise_seed),
-                        sampler=sampler,
-                        sigmas=sigmas_p2,
-                        driven_audio_mode=bool(use_driven_audio),
-                        driven_audio_strength=float(audio_driven_strength),
-                    )
-                elif p2_use_ccw:
-                    pass2_latent = _run_chained_ccw_pass(
-                        model=model,
-                        conditioning=p2_cond,
-                        latent_image=up_av_latent,
-                        base_seed=int(noise_seed),
-                        sampler=sampler,
-                        sigmas=sigmas_p2,
-                        context_length=p2_ctx_len,
-                        context_overlap=p2_ctx_ov,
-                        anchor_strength=float(anchor_strength),
-                        audio_anchor_strength=float(audio_anchor_strength),
-                        audio_crossfade=int(audio_crossfade),
-                        seed_offset_per_window=bool(seed_offset_per_window),
-                        unique_id=unique_id,
-                        stage_prefix="Upscaling",
-                        prog_start=0.62,
-                        prog_end=0.80,
-                        driven_audio_mode=bool(use_driven_audio),
-                        driven_audio_strength=float(audio_driven_strength),
-                    )
-                else:
-                    _send_h3cc_progress(unique_id, "Upscaling...", 0.65, -1, p2_num_windows)
-                    pass2_latent = _run_native_cw_pass(
-                        model=model,
-                        conditioning=p2_cond,
-                        latent_image=up_av_latent,
-                        base_seed=int(noise_seed),
-                        sampler=sampler,
-                        sigmas=sigmas_p2,
-                        ctx_len_lat=p2_ctx_len_lat,
-                        ctx_ov_lat=p2_ctx_ov_lat,
-                        fuse_method=p2_fuse,
-                        freenoise=bool(freenoise),
-                        driven_audio_mode=bool(use_driven_audio),
-                        driven_audio_strength=float(audio_driven_strength),
-                    )
-                del p2_cond
-                p2_s = pass2_latent["samples"]
-                video_tensor_for_decode = p2_s.unbind()[0] if isinstance(p2_s, comfy.nested_tensor.NestedTensor) else p2_s
-                del pass2_latent, p2_s, up_av_latent, up_v_tensor
-            else:
-                video_tensor_for_decode = up_v_tensor
-                del up_av_latent
+                    video_tensor_for_decode = up_v_tensor
+                    del up_av_latent
+            finally:
+                if p2_model is not model:
+                    _release_cloned_patcher(p2_model, model)
+                p2_model = None
 
         del combined_cond
-        gc.collect()
-        _maybe_soft_empty_cache(force=True)
+        _unload_models_for_phase("Sampling -> VAE Decode")
 
         # 5. VAE Decoding (80% -> 90%) — pass video-only tensor to VAEDecode
         _check_interrupted()
@@ -2363,16 +2520,21 @@ def _create_standalone_ccw_outer_sample_wrapper(
                 else:
                     win_noise = _slice_av_tensor(unpacked_noise, s_lat, e_lat, s_aud, e_aud, dev=dev, copy=True)
 
-                # Optionally split multi-entry conditionings across windows
+                # Optionally split multi-entry conditionings across windows (time-center aligned)
                 if split_conds_to_windows and guider is not None and isinstance(orig_conds, dict):
                     win_conds = {}
                     for k, clist in orig_conds.items():
                         if isinstance(clist, list) and len(clist) > 1:
-                            if len(clist) == num_windows:
-                                win_conds[k] = [clist[i]]
-                            else:
-                                c_idx = min(len(clist) - 1, int(round(i * (len(clist) - 1) / max(1, num_windows - 1))))
-                                win_conds[k] = [clist[c_idx]]
+                            c_idx = _select_ccw_cond_index(
+                                win_idx=i,
+                                num_windows=num_windows,
+                                num_conds=len(clist),
+                                s_lat=s_lat,
+                                e_lat=e_lat,
+                                total_lat=total_lat,
+                                cond_windows=None,
+                            )
+                            win_conds[k] = [clist[c_idx]]
                         else:
                             win_conds[k] = clist
                     guider.conds = win_conds

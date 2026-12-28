@@ -96,10 +96,15 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
   * ライセンス整合性（本パックは **GPL-3.0**）を保つため、CodecOPSD のソースコードは **1 行も同梱していません**。実行時・UI 起動時に `GET /h3_context_chain/codecopsd_status` で公式 [`Kiteretsu77/CodecOPSD`](https://github.com/Kiteretsu77/CodecOPSD) の導入有無を動的チェックし、未導入環境では UI 項目を自動でグレーアウトします。
   * 導入済みかつ ON のときは、Pass 1 のみ公式 CodecOPSD のコンディショナーと専用 LoRA パッチを動的呼び出しし、Pass 2 は未パッチの元モデル（`minimax_refs` 除外）で安全に実行します。
 
-### 6. v0.3.1 〜 v0.3.3 更新内容
+### 6. v0.3.1 〜 v0.3.4 更新内容
 * **v0.3.1 — `chained-ccw` モード時の CodecOPSD 自動オフ**：間引き済み参照トークンと固定オーバーラップアンカーの競合による参照再現性・プロンプト追従性の低下を防ぐため、`Fuse = chained-ccw` 選択時は CodecOPSD を UI・バックエンドの両方で自動無効化します。
 * **v0.3.2 — Pass 2 VRAM ガード（25 GB 以下 GPU）＆参照動画チャンク処理**：16 GB（`73f` / `90f`）・24 GB（`90f` / `107f`）GPU で高解像度（`>= 1.2 MP`）の Pass 2 を行う際に `context_length` を自動上限キャップし、`Up Fuse = same(none)` の場合は自動で `chained-ccw` 分割へ切り替えます。あわせて `ref_video` の 64 フレームチャンク・リサイズと音声デコード解放後の `gc.collect()` を導入しています。
 * **v0.3.3 — Pass 2 VRAM ガード時の Overlap 自動連動縮小**：28 秒 FHD・`175/73` 設定などで Pass 2 の `context_length` だけが `90f` に縮まり、`context_overlap = 73f` が取り残されて 36 ウィンドウに細分化されていた不具合を修正しました。`_calc_pass2_guard_overlap()` を追加し、H3 格子（`17k + 5`）上で `Overlap` を実効ウィンドウ長の約 1/3 以下（`73f -> 22f` / `90f -> 22f` / `107f -> 39f` / `124f -> 39f`）へ自動縮小します（28 秒 FHD が 24 GB GPU で **36 → 10 ウィンドウ**、16 GB GPU で **13 ウィンドウ** に収まります）。
+* **v0.3.4 — Pass 2 `shift_video <= 5.0` 自動クランプ・フェーズ境界モデル解放・CCW 時間中心 Conditioning 同期**：
+  * **Pass 2 `shift_video <= 5.0` 自動クランプ（`_clamp_h3_refine_shift`）**：`upscale_denoise < 0.85` の Pass 2 リファイン時、上流モデルを変更せずクローン側のみ `shift_video` を `5.0` 以下へ自動クランプし、低デノイズ時の過剰なノイズ投入・背景描き換わりを抑制します。
+  * **フェーズ境界のモデル解放 ＆ 参照テンソル重複排除**：Conditioning キャッシュ MISS 時のみ Pass 1 開始前に Qwen3-VL / VAE をアンロード（キャッシュ HIT 時は DiT を保持して高速維持）し、VAE デコード前にも DiT を解放することで、共有 GPU メモリ張り付きやシステム RAM 逼迫による速度低下を防止します。CPU / ディスクキャッシュ退避時の `minimax_refs` 重複複製も解消しました。
+  * **CCW の時間中心ベース Conditioning マッピング（`_select_ccw_cond_index`）**：Pass 2 VRAM ガード等で Pass 1 とウィンドウ数が異なる場合（例：4W → 11W）、単純インデックス丸めではなく時間中心位置ベースで Pass 1 タイムラインへ正確に割り当てます。
+  * **`Up Fuse` 運用の目安**：16〜24 GB GPU での速度・安全完走優先は既定の `Up Fuse = same`（`chained-ccw`）、ビルの窓格子や木の枝など静止背景の継ぎ目ブレを完全に消したい本番出力では `Up Fuse = pyramid`（`FreeNoise = OFF`）を推奨します。
 
 ---
 
