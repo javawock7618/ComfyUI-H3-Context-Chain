@@ -2770,7 +2770,7 @@ function setupContextConditioningUI(node) {
         populateOpsdLoraOptions(_h3ccOpsdStatus.loras, _h3ccOpsdStatus.default_lora);
 
         const rOpsdEn = makeBridgeRow("CodecOPSD", chkOpsd, "Optional bridge to official ComfyUI-CodecOPSD (install Kiteretsu77/CodecOPSD to enable)");
-        const rOpsdLora = makeBridgeRow("OPSD LoRA", selOpsdLora, "CodecOPSD LoRA file (e.g. codecopsd_minimax_h3_ref2va.safetensors) for Pass 1");
+        const rOpsdLora = makeBridgeRow("OPSD LoRA", selOpsdLora, "CodecOPSD LoRA file (e.g. codecopsd_minimax_h3_ref2va_v1.5.safetensors, lora_scope=auto) for Pass 1");
 
         fetchCodecOpsdStatusOnce((st) => {
             populateOpsdLoraOptions(st.loras, st.default_lora);
@@ -2849,17 +2849,16 @@ function setupContextConditioningUI(node) {
             if (document.activeElement !== numUpDen.inp) numUpDen.inp.value = numUpDen.fmt(Number(wUpDenoise?.value ?? 0.30));
 
             const opsdAvail = Boolean(_h3ccOpsdStatus.available);
-            const opsdBlockedByCcw = p1FuseVal === "chained-ccw";
-            const opsdUsable = opsdAvail && !opsdBlockedByCcw;
+            const opsdUsable = opsdAvail;
             const opsdOn = opsdUsable && Boolean(wEnOpsd?.value);
             chkOpsd.checked = opsdOn;
             chkOpsd.disabled = !opsdUsable;
             rOpsdEn.classList.toggle("disabled", !opsdUsable);
             rOpsdEn.title = !opsdAvail
                 ? "Official ComfyUI-CodecOPSD not detected (install Kiteretsu77/CodecOPSD to enable)"
-                : opsdBlockedByCcw
-                    ? "Automatically disabled when Fuse = chained-ccw (switch Fuse to 'none' or native mode to enable CodecOPSD)"
-                    : "Enable optional ComfyUI-CodecOPSD bridge for faster Ref2VA Pass 1 denoising";
+                : p1FuseVal === "chained-ccw"
+                    ? "Enable optional ComfyUI-CodecOPSD bridge for Pass 1 (V1.5 LoRA recommended; best with ref_video, turn OFF if image-only reference drift occurs)"
+                    : "Enable optional ComfyUI-CodecOPSD bridge for faster Ref2VA Pass 1 denoising (V1.5 LoRA recommended)";
             const opsdLoraDisabled = !opsdUsable || !opsdOn;
             selOpsdLora.disabled = opsdLoraDisabled;
             rOpsdLora.classList.toggle("disabled", !opsdUsable);

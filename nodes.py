@@ -716,28 +716,48 @@ def _strip_minimax_refs(cond_list):
 # =========================================================================
 
 def _find_codecopsd_nodes():
-    """Dynamically locate official ComfyUI-CodecOPSD nodes if installed in user's ComfyUI."""
+    """Dynamically locate official ComfyUI-CodecOPSD Ref2VA nodes (ignoring FastSaveVideo & Image nodes)."""
     mappings = getattr(nodes, "NODE_CLASS_MAPPINGS", {}) or {}
     disp = getattr(nodes, "NODE_DISPLAY_NAME_MAPPINGS", {}) or {}
-    cond_key = None
-    lora_key = None
+    cond_key = "CodecOPSDRef2VAEncode" if "CodecOPSDRef2VAEncode" in mappings else None
+    lora_key = "CodecOPSDLoRA" if "CodecOPSDLoRA" in mappings else None
+    if cond_key and lora_key:
+        return cond_key, lora_key
+
     for k in mappings.keys():
         kl = str(k).lower()
         dl = str(disp.get(k, "")).lower()
-        if "codecopsd" in kl or "codecopsd" in dl:
-            if "lora" in kl or "lora" in dl:
-                lora_key = lora_key or k
-            else:
-                cond_key = cond_key or k
+        if "codecopsd" not in kl and "codecopsd" not in dl:
+            continue
+        # Skip Save Video (fast) and MiniMax-H3-Image nodes bundled in newer CodecOPSD releases
+        if any(skip in kl or skip in dl for skip in ("save", "image")):
+            continue
+        if "lora" in kl or "lora" in dl:
+            lora_key = lora_key or k
+        elif any(tok in kl or tok in dl for tok in ("ref2va", "reference to video", "encode")):
+            cond_key = cond_key or k
     return cond_key, lora_key
+
+
+def _codecopsd_lora_sort_key(name: str):
+    """Prioritize CodecOPSD Ref2VA LoRAs (newest version such as v1.5 first)."""
+    sl = str(name or "").lower()
+    is_opsd = "codecopsd" in sl
+    is_img = "image" in sl and "ref2va" not in sl and "video" not in sl
+    is_ref2va = is_opsd and not is_img
+    # Extract semantic version tuple (e.g. v1.5 -> (1, 5)) so v1.5 sorts ahead of v1.0 / unversioned
+    import re as _re
+    m = _re.search(r"v(\d+)(?:\.(\d+))?", sl)
+    ver_rank = (-int(m.group(1)), -int(m.group(2) or 0)) if m else (0, 0)
+    tier = 0 if is_ref2va else (1 if is_opsd else 2)
+    return (tier, ver_rank, sl)
 
 
 def _get_available_loras():
     if folder_paths is not None and hasattr(folder_paths, "get_filename_list"):
         try:
             loras = list(folder_paths.get_filename_list("loras") or [])
-            # Sort CodecOPSD LoRAs to the top for convenience
-            loras.sort(key=lambda s: (0 if "codecopsd" in str(s).lower() else 1, str(s).lower()))
+            loras.sort(key=_codecopsd_lora_sort_key)
             return loras
         except Exception:
             pass
@@ -745,10 +765,11 @@ def _get_available_loras():
 
 
 def _extract_input_defaults(cls):
-    """Read input names, defaults, and V3 Autogrow prefixes from INPUT_TYPES() or V3 define_schema()."""
+    """Read input names, defaults, V3 Autogrow prefixes, and combo options from INPUT_TYPES() or define_schema()."""
     defaults = {}
     all_keys = set()
     autogrow_prefixes = {}
+    combo_options = {}
     # 1. ComfyUI V3 io.ComfyNode schema
     try:
         if hasattr(cls, "define_schema") and callable(cls.define_schema):
@@ -761,6 +782,9 @@ def _extract_input_defaults(cls):
                 all_keys.add(k)
                 if hasattr(inp, "default") and getattr(inp, "default") is not None:
                     defaults[k] = getattr(inp, "default")
+                opts = getattr(inp, "options", None)
+                if isinstance(opts, (list, tuple)) and len(opts) > 0:
+                    combo_options[k] = list(opts)
                 tpl = getattr(inp, "template", None)
                 if tpl is not None:
                     pref = getattr(tpl, "prefix", None)
@@ -782,11 +806,13 @@ def _extract_input_defaults(cls):
                         if isinstance(v, (list, tuple)) and len(v) >= 1:
                             if len(v) >= 2 and isinstance(v[1], dict) and "default" in v[1]:
                                 defaults[k] = v[1]["default"]
-                            elif isinstance(v[0], (list, tuple)) and len(v[0]) > 0:
-                                defaults[k] = v[0][0]
+                            if isinstance(v[0], (list, tuple)) and len(v[0]) > 0:
+                                combo_options[k] = list(v[0])
+                                if k not in defaults:
+                                    defaults[k] = v[0][0]
     except Exception:
         pass
-    return all_keys, defaults, autogrow_prefixes
+    return all_keys, defaults, autogrow_prefixes, combo_options
 
 
 def _invoke_node_flex(node_name: str, candidate_kwargs: dict):
@@ -794,7 +820,7 @@ def _invoke_node_flex(node_name: str, candidate_kwargs: dict):
     cls = nodes.NODE_CLASS_MAPPINGS.get(node_name)
     if cls is None:
         raise RuntimeError(f"ComfyUI node '{node_name}' is not registered.")
-    all_keys, defaults, _ = _extract_input_defaults(cls)
+    all_keys, defaults, _, _ = _extract_input_defaults(cls)
 
     if hasattr(cls, "execute") and callable(getattr(cls, "execute")):
         fn = cls.execute
@@ -844,7 +870,9 @@ def _apply_codecopsd_lora_patch(model, lora_name: str):
     lora_sel = str(lora_name or "").strip()
     if not lora_sel:
         loras = _get_available_loras()
-        opsd = [x for x in loras if "codecopsd" in str(x).lower()]
+        opsd = [x for x in loras if _codecopsd_lora_sort_key(x)[0] == 0]
+        if not opsd:
+            opsd = [x for x in loras if "codecopsd" in str(x).lower()]
         if opsd:
             lora_sel = opsd[0]
         else:
@@ -857,8 +885,11 @@ def _apply_codecopsd_lora_patch(model, lora_name: str):
         "lora_path": lora_sel,
         "strength": 1.0,
         "strength_model": 1.0,
+        "sage_attention": False,
+        "lora_scope": "auto",
     }
     res = _invoke_node_flex(lora_key, cands)
+    logging.info("[H3-Context-Chain] Applied CodecOPSD LoRA '%s' (lora_scope=auto).", lora_sel)
     if isinstance(res, (list, tuple)) and len(res) > 0:
         return res[0]
     return res
@@ -882,7 +913,7 @@ def _encode_window_with_codecopsd(
     """Invoke official MiniMax H3 Reference to Video with CodecOPSD node for one prompt.
     Supports both ComfyUI V3 io.Autogrow dict inputs (ref_images={'ref_image_0': ...}) and V1 flat inputs."""
     cls = nodes.NODE_CLASS_MAPPINGS.get(cond_key)
-    all_keys, _, ag_prefixes = _extract_input_defaults(cls)
+    all_keys, _, ag_prefixes, combo_options = _extract_input_defaults(cls)
     fn = getattr(cls, "execute", None) if (cls is not None and callable(getattr(cls, "execute", None))) else None
     sig_names = set()
     if fn is not None:
@@ -910,6 +941,15 @@ def _encode_window_with_codecopsd(
         "num_frames": int(frame_count),
         "ref_image_size": str(ref_image_size),
     }
+
+    # Map ref_image_size ('max' / 'match') to CodecOPSD V1.5+ 'picture_size' combo when present
+    pic_opts = combo_options.get("picture_size") or []
+    if pic_opts:
+        if str(ref_image_size) == "match":
+            official_opt = next((o for o in pic_opts if "official" in str(o).lower()), None)
+            cands["picture_size"] = official_opt if official_opt is not None else pic_opts[0]
+        else:
+            cands["picture_size"] = pic_opts[0]
 
     if uses_autogrow_dicts:
         # ComfyUI V3 Autogrow expects dicts keyed by f"{prefix}{idx}" (e.g. ref_image_0, ref_video_0, ...)
@@ -984,9 +1024,14 @@ def _register_h3cc_routes():
         loras = _get_available_loras()
         default_lora = ""
         for item in loras:
-            if "codecopsd" in str(item).lower():
+            if _codecopsd_lora_sort_key(item)[0] == 0:
                 default_lora = str(item)
                 break
+        if not default_lora:
+            for item in loras:
+                if "codecopsd" in str(item).lower():
+                    default_lora = str(item)
+                    break
         return _aiohttp_web.json_response({
             "available": bool(cond_key and lora_key),
             "cond_node": cond_key or "",
@@ -1547,7 +1592,7 @@ class ComfyUIH3ContextChain:
                 "codecopsd_lora": ("STRING", {
                     "default": "",
                     "multiline": False,
-                    "tooltip": "CodecOPSD LoRA filename (e.g. codecopsd_minimax_h3_ref2va.safetensors) used when enable_codecopsd is ON.",
+                    "tooltip": "CodecOPSD LoRA filename (e.g. codecopsd_minimax_h3_ref2va_v1.5.safetensors) used when enable_codecopsd is ON (lora_scope=auto).",
                 }),
             },
             "optional": _H3ContextOptionalDict({
@@ -1721,23 +1766,21 @@ class ComfyUIH3ContextChain:
         # Ensure HTTP status route is registered once PromptServer is ready
         _register_h3cc_routes()
 
-        # Check optional CodecOPSD availability when requested
-        # Auto-disable CodecOPSD in chained-ccw mode (pruned refs + fixed overlap anchor degrades ref/prompt adherence)
+        # Check optional CodecOPSD availability when requested (V1.5 supports lora_scope='all', allowed in all fuse modes)
         use_opsd = False
         opsd_cond_key = None
         if bool(enable_codecopsd):
-            if str(fuse_method) == "chained-ccw":
-                logging.info(
-                    "[H3-Context-Chain] CodecOPSD is automatically disabled when fuse_method='chained-ccw' to preserve reference fidelity and prompt adherence."
-                )
-            else:
-                opsd_cond_key, opsd_lora_key = _find_codecopsd_nodes()
-                if opsd_cond_key and opsd_lora_key:
-                    use_opsd = True
-                else:
-                    logging.warning(
-                        "[H3-Context-Chain] enable_codecopsd=True but official ComfyUI-CodecOPSD nodes were not found; falling back to standard Ref2VA."
+            opsd_cond_key, opsd_lora_key = _find_codecopsd_nodes()
+            if opsd_cond_key and opsd_lora_key:
+                use_opsd = True
+                if str(fuse_method) == "chained-ccw":
+                    logging.info(
+                        "[H3-Context-Chain] CodecOPSD enabled with chained-ccw (V1.5 LoRA recommended; disable if image-only reference drift occurs)."
                     )
+            else:
+                logging.warning(
+                    "[H3-Context-Chain] enable_codecopsd=True but official ComfyUI-CodecOPSD Ref2VA nodes were not found; falling back to standard Ref2VA."
+                )
 
         # Build content-addressed cache key for Ref2VA + CLIP conditioning
         has_ref_video = any(kwargs.get(f"ref_video_{idx}") is not None for idx in range(1, 4))
@@ -1765,7 +1808,7 @@ class ComfyUIH3ContextChain:
             aud_fps,
         )
         stable_disk_key = _make_stable_disk_key([
-            "v033",
+            "v035",
             "opsd" if use_opsd else "std",
             str(ref_image_size),
             [w_px, h_px] if (ref_image_size == "match" or use_opsd) else None,
@@ -1858,7 +1901,7 @@ class ComfyUIH3ContextChain:
                     aud_fps,
                 )
                 stable_disk_key = _make_stable_disk_key([
-                    "v033",
+                    "v035",
                     "std",
                     str(ref_image_size),
                     [w_px, h_px] if ref_image_size == "match" else None,
