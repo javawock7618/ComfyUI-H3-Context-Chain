@@ -1165,6 +1165,8 @@ function parseState(raw, fallbackProp) {
         resolved: { duration: null, width: null, height: null, ctxLen: null, overlap: null },
         seedMode: "randomize",
         samplerCompact: false,
+        resumeEnabled: false,
+        resumeFrom: "auto",
         size: null,
     };
     for (const c of [raw, fallbackProp]) {
@@ -1202,6 +1204,10 @@ function parseState(raw, fallbackProp) {
                     base.seedMode = obj.seedMode;
                 }
                 base.samplerCompact = Boolean(obj.samplerCompact);
+                base.resumeEnabled = Boolean(obj.resumeEnabled);
+                if (typeof obj.resumeFrom === "string" && obj.resumeFrom.trim()) {
+                    base.resumeFrom = obj.resumeFrom.trim();
+                }
                 if (isSizePair(obj.size)) {
                     base.size = [Number(obj.size[0]) || DEFAULT_W, Number(obj.size[1]) || DEFAULT_H];
                 }
@@ -1685,6 +1691,46 @@ function injectStylesOnce() {
             background: #1f293b;
             margin: 1px 0;
         }
+        .h3cc-b-resume-bar {
+            grid-column: 1 / -1;
+            display: none;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 3px 7px;
+            background: rgba(56, 189, 248, 0.08);
+            border: 1px solid rgba(56, 189, 248, 0.30);
+            border-radius: 5px;
+            min-height: 22px;
+        }
+        .h3cc-b-resume-bar.visible { display: flex; }
+        .h3cc-b-resume-info {
+            font-size: 10px;
+            font-weight: 600;
+            color: #7dd3fc;
+            font-variant-numeric: tabular-nums;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+        }
+        .h3cc-b-resume-clear {
+            background: rgba(244, 63, 94, 0.16);
+            color: #fda4af;
+            border: 1px solid rgba(244, 63, 94, 0.42);
+            border-radius: 4px;
+            padding: 1px 7px;
+            font-size: 9.5px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .h3cc-b-resume-clear:hover {
+            background: rgba(244, 63, 94, 0.30);
+            color: #ffffff;
+            border-color: #fb7185;
+        }
         .h3cc-toggle-btn {
             box-sizing: border-box;
             width: 100%;
@@ -2167,6 +2213,8 @@ function setupContextConditioningUI(node) {
             resolved: state.resolved,
             seedMode: state.seedMode || "randomize",
             samplerCompact: Boolean(state.samplerCompact),
+            resumeEnabled: Boolean(state.resumeEnabled),
+            resumeFrom: String(state.resumeFrom || "auto"),
             size: state.size,
         });
         if (wState) wState.value = serialized;
@@ -2462,6 +2510,8 @@ function setupContextConditioningUI(node) {
     const isAIO = (node.comfyClass || node.type) === AIO_NODE;
     let syncAioControls = null;
     let rollAioSeedIfRandom = null;
+    let refreshResumeStatus = null;
+    let applyResumeMeta = null;
     let bridgeCardEl = null;
 
     if (isAIO) {
@@ -2800,6 +2850,136 @@ function setupContextConditioningUI(node) {
         const rAudMode = makeBridgeRow("Audio 1 Mode", selAudMode, "When ref_audio_1 is connected: 'reference' (Ref2VA conditioning) or 'driven' (encode into audio latent)");
         const rAudStr = makeBridgeRow("Audio Driven Str", numAudStr.box, "In 'driven' mode, audio latent lock strength (1.00 = exact driven audio)");
 
+        // Window-Level Resume Checkpoint section (Toggle mode, auto-cleared on completion)
+        let resumeMeta = null;
+        const resDiv = document.createElement("div");
+        resDiv.className = "h3cc-b-div";
+
+        const chkResume = document.createElement("input");
+        chkResume.type = "checkbox";
+        chkResume.className = "h3cc-b-chk";
+        chkResume.checked = Boolean(state.resumeEnabled);
+        chkResume.addEventListener("pointerdown", (e) => e.stopPropagation());
+        chkResume.addEventListener("change", (e) => {
+            e.stopPropagation();
+            state.resumeEnabled = Boolean(chkResume.checked);
+            saveState();
+            syncAioControls?.();
+        });
+
+        const selResumeFrom = document.createElement("select");
+        selResumeFrom.className = "h3cc-b-sel";
+        selResumeFrom.addEventListener("change", () => {
+            state.resumeFrom = String(selResumeFrom.value || "auto");
+            saveState();
+            syncAioControls?.();
+        });
+
+        const rResumeEn = makeBridgeRow("Resume", chkResume, "Resume from saved window checkpoint (auto-disabled & deleted after full completion)");
+        const rResumeFrom = makeBridgeRow("Resume From", selResumeFrom, "Choose Auto (next window) or rewind to an earlier window / Pass 2 start");
+
+        const resumeInfoBar = document.createElement("div");
+        resumeInfoBar.className = "h3cc-b-resume-bar";
+        const resumeInfoTxt = document.createElement("span");
+        resumeInfoTxt.className = "h3cc-b-resume-info";
+        const btnResumeClear = document.createElement("button");
+        btnResumeClear.type = "button";
+        btnResumeClear.className = "h3cc-b-resume-clear";
+        btnResumeClear.textContent = "Clear";
+        btnResumeClear.title = "Delete saved resume checkpoint for this node";
+        btnResumeClear.addEventListener("pointerdown", (e) => e.stopPropagation());
+        btnResumeClear.addEventListener("click", async (e) => {
+            e.stopPropagation();
+            try {
+                await api.fetchApi("/h3_context_chain/resume_clear", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ node_id: String(node.id ?? "") }),
+                });
+            } catch (_) {}
+            resumeMeta = null;
+            state.resumeEnabled = false;
+            state.resumeFrom = "auto";
+            saveState();
+            syncAioControls?.();
+        });
+        resumeInfoBar.append(resumeInfoTxt, btnResumeClear);
+
+        const rebuildResumeFromOptions = (meta) => {
+            const curVal = String(state.resumeFrom || "auto");
+            selResumeFrom.innerHTML = "";
+            const addOpt = (v, label) => {
+                const o = document.createElement("option");
+                o.value = v;
+                o.textContent = label;
+                selResumeFrom.appendChild(o);
+            };
+            if (!meta) {
+                addOpt("auto", "(no checkpoint)");
+                selResumeFrom.value = "auto";
+                return;
+            }
+            const stage = String(meta.stage || "");
+            const p1Done = Math.max(0, Number(meta.p1_completed || 0));
+            const p1Tot = Math.max(1, Number(meta.p1_total || 1));
+            const p2Done = Math.max(0, Number(meta.p2_completed || 0));
+            const p2Tot = Math.max(0, Number(meta.p2_total || 0));
+
+            let autoLabel = "Auto (Next)";
+            if (stage === "pass1_ccw") {
+                autoLabel = `Auto (P1 W${Math.min(p1Tot, p1Done + 1)}/${p1Tot})`;
+            } else if (stage === "pass1_done") {
+                autoLabel = "Auto (Pass 2)";
+            } else if (stage === "pass2_ccw" && p2Tot > 0) {
+                autoLabel = `Auto (P2 W${Math.min(p2Tot, p2Done + 1)}/${p2Tot})`;
+            }
+            addOpt("auto", autoLabel);
+
+            const validVals = new Set(["auto"]);
+            const maxRewindW = Math.min(p1Tot, p1Done + 1);
+            for (let k = 2; k <= maxRewindW; k++) {
+                const val = `p1_w${k}`;
+                addOpt(val, `Rewind -> P1 W${k}/${p1Tot}`);
+                validVals.add(val);
+            }
+            if (stage === "pass1_done" || stage === "pass2_ccw") {
+                addOpt("pass2", "Pass 2 (Start)");
+                validVals.add("pass2");
+            }
+            if (validVals.has(curVal)) {
+                selResumeFrom.value = curVal;
+            } else {
+                state.resumeFrom = "auto";
+                selResumeFrom.value = "auto";
+            }
+        };
+
+        applyResumeMeta = (meta, resetToggle = false) => {
+            resumeMeta = meta && typeof meta === "object" ? meta : null;
+            if (!resumeMeta || resetToggle) {
+                if (state.resumeEnabled) {
+                    state.resumeEnabled = false;
+                }
+                if (resetToggle || !resumeMeta) {
+                    state.resumeFrom = "auto";
+                }
+                saveState();
+            }
+            rebuildResumeFromOptions(resumeMeta);
+            syncAioControls?.();
+        };
+
+        refreshResumeStatus = async () => {
+            if (node?.id == null) return;
+            try {
+                const resp = await api.fetchApi(`/h3_context_chain/resume_status?node_id=${encodeURIComponent(String(node.id))}`);
+                if (resp && resp.ok) {
+                    const data = await resp.json();
+                    applyResumeMeta(data?.exists ? data.meta : null, false);
+                }
+            } catch (_) {}
+        };
+
         bBody.append(
             rSampler, rSched,
             rSteps, rSeed,
@@ -2807,6 +2987,7 @@ function setupContextConditioningUI(node) {
             audDiv, rAudMode, rAudStr,
             upDiv, rUpEn, rUpScale, rUpSteps, rUpDen, rStripP2, rDiskCache,
             opsdDiv, rOpsdEn, rOpsdLora,
+            resDiv, rResumeEn, rResumeFrom, resumeInfoBar,
             defDiv, rDefEn, rDefStr, rDefDir, rTiled
         );
         bridgeCardEl.append(bHead, bBody);
@@ -2890,9 +3071,43 @@ function setupContextConditioningUI(node) {
                 btn.disabled = audStrDisabled;
             }
 
+            const isP1Ccw = p1FuseVal === "chained-ccw";
+            const hasResumeCkpt = Boolean(resumeMeta);
+            const resumeUsable = isP1Ccw && hasResumeCkpt;
+            const resumeOn = resumeUsable && Boolean(state.resumeEnabled);
+            chkResume.checked = resumeOn;
+            chkResume.disabled = !resumeUsable;
+            rResumeEn.classList.toggle("disabled", !resumeUsable);
+            rResumeEn.title = !isP1Ccw
+                ? "Resume is only available when Fuse = chained-ccw"
+                : !hasResumeCkpt
+                    ? "No saved checkpoint yet (auto-saved after each completed Pass 1 CCW window)"
+                    : "Resume from saved window checkpoint (auto-disabled & deleted after full completion)";
+            selResumeFrom.disabled = !resumeUsable || !resumeOn;
+            rResumeFrom.classList.toggle("disabled", !resumeUsable);
+            rResumeFrom.classList.toggle("dimmed", resumeUsable && !resumeOn);
+            resumeInfoBar.classList.toggle("visible", isP1Ccw && hasResumeCkpt);
+            if (hasResumeCkpt) {
+                const st = String(resumeMeta.stage || "");
+                const p1d = Number(resumeMeta.p1_completed || 0);
+                const p1t = Number(resumeMeta.p1_total || 0);
+                const p2d = Number(resumeMeta.p2_completed || 0);
+                const p2t = Number(resumeMeta.p2_total || 0);
+                const dimStr = st === "pass2_ccw" && resumeMeta.up_w
+                    ? `${resumeMeta.up_w}×${resumeMeta.up_h}`
+                    : `${resumeMeta.w_px || "?"}×${resumeMeta.h_px || "?"}`;
+                const stTxt = st === "pass1_ccw"
+                    ? `P1 W${p1d}/${p1t}`
+                    : st === "pass1_done"
+                        ? `P1 Done (${p1t}W)`
+                        : `P2 W${p2d}/${p2t}`;
+                resumeInfoTxt.textContent = `Saved: ${stTxt} • ${dimStr} • ${resumeMeta.aligned_frames || "?"}f`;
+            }
+
             const parts = [
                 `${selSampler.value}/${selSched.value}`,
                 `${Math.round(Number(wSteps?.value ?? 8))}st`,
+                ...(resumeOn ? ["Resume"] : []),
                 ...(refAud1Linked && isDrivenMode ? [`Aud:Driven(${Number(wAudioStr?.value ?? 1.0).toFixed(2)})`] : []),
                 ...(opsdOn ? ["OPSD"] : []),
                 ...(Boolean(wDiskCache?.value) ? ["DiskCache"] : []),
@@ -3752,6 +3967,9 @@ function setupContextConditioningUI(node) {
                 state.resolved.overlap = info.overlap;
                 resolvedChanged = true;
             }
+            if (info.resume_cleared) {
+                applyResumeMeta?.(null, true);
+            }
             if (resolvedChanged) saveState();
             syncLinkedInputsAndControls();
             rebuildWindows(false);
@@ -3937,6 +4155,12 @@ function setupContextConditioningUI(node) {
         setActiveTimelineWindow(-1);
     };
 
+    const onH3ccResumeUpdated = (ev) => {
+        const d = ev?.detail || {};
+        if (!d.node_id || String(d.node_id) !== String(node.id)) return;
+        applyResumeMeta?.(d.exists ? d.meta : null, !d.exists);
+    };
+
     const onH3ccProgress = (ev) => {
         const d = ev?.detail || {};
         if (!d.node_id || String(d.node_id) !== String(node.id)) return;
@@ -4053,11 +4277,13 @@ function setupContextConditioningUI(node) {
         ownSamplerFinished = true;
         setActiveTimelineWindow(-1);
         setStatusUI("Interrupted", 0, "interrupted");
+        refreshResumeStatus?.();
     };
 
     if (api && typeof api.addEventListener === "function") {
         api.addEventListener("execution_start", onExecStart);
         api.addEventListener("h3cc_progress", onH3ccProgress);
+        api.addEventListener("h3cc_resume_updated", onH3ccResumeUpdated);
         api.addEventListener("executing", onExecuting);
         api.addEventListener("progress", onGlobalProgress);
         api.addEventListener("execution_success", onExecSuccess);
@@ -4087,6 +4313,7 @@ function setupContextConditioningUI(node) {
         if (api && typeof api.removeEventListener === "function") {
             api.removeEventListener("execution_start", onExecStart);
             api.removeEventListener("h3cc_progress", onH3ccProgress);
+            api.removeEventListener("h3cc_resume_updated", onH3ccResumeUpdated);
             api.removeEventListener("executing", onExecuting);
             api.removeEventListener("progress", onGlobalProgress);
             api.removeEventListener("execution_success", onExecSuccess);
@@ -4103,6 +4330,7 @@ function setupContextConditioningUI(node) {
     syncLinkedInputsAndControls();
     rebuildWindows(true);
     ioCtrl.applyCollapse(true);
+    setTimeout(() => refreshResumeStatus?.(), 150);
 
     if (isSizePair(state.size)) {
         node.setSize([Math.max(MIN_W, state.size[0]), Math.max(440, state.size[1])]);

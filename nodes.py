@@ -17,7 +17,9 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
+import time
 import torch
 
 import nodes
@@ -56,6 +58,22 @@ def _send_h3cc_progress(node_id, stage: str, progress: float, active_window: int
                 "progress": float(max(0.0, min(1.0, progress))),
                 "active_window": int(active_window),
                 "total_windows": int(total_windows),
+            },
+        )
+    except Exception:
+        pass
+
+
+def _send_h3cc_resume_updated(node_id, meta):
+    if PromptServer is None or getattr(PromptServer, "instance", None) is None:
+        return
+    try:
+        PromptServer.instance.send_sync(
+            "h3cc_resume_updated",
+            {
+                "node_id": str(node_id) if node_id is not None else "",
+                "exists": bool(meta is not None),
+                "meta": meta,
             },
         )
     except Exception:
@@ -699,6 +717,122 @@ def _disk_cache_put(stable_key: str, cond_cpu):
         logging.warning("[H3-Context-Chain] Disk conditioning cache write skipped: %s", e)
 
 
+# =========================================================================
+# Window-Level Resume Checkpoint Storage (temp/h3cc_resume, atomic save)
+# =========================================================================
+
+def _get_resume_dir() -> str:
+    base = None
+    if folder_paths is not None and hasattr(folder_paths, "get_temp_directory"):
+        try:
+            base = folder_paths.get_temp_directory()
+        except Exception:
+            base = None
+    if not base:
+        base = tempfile.gettempdir()
+    d = os.path.join(base, "h3cc_resume")
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _sanitize_resume_node_id(node_id) -> str:
+    s = str(node_id if node_id is not None else "").strip()
+    if not s:
+        return "default"
+    cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", s)
+    return cleaned[:64] or "default"
+
+
+def _resume_paths(node_id):
+    d = _get_resume_dir()
+    key = _sanitize_resume_node_id(node_id)
+    return (
+        os.path.join(d, f"ckpt_{key}.pt"),
+        os.path.join(d, f"ckpt_{key}.meta.json"),
+    )
+
+
+def _read_resume_meta(node_id):
+    pt_path, meta_path = _resume_paths(node_id)
+    if not os.path.isfile(pt_path) or not os.path.isfile(meta_path):
+        return None
+    try:
+        with open(meta_path, "r", encoding="utf-8") as f:
+            meta = json.load(f)
+        if isinstance(meta, dict):
+            return meta
+    except Exception:
+        pass
+    return None
+
+
+def _save_resume_checkpoint(node_id, payload: dict, meta: dict):
+    pt_path, meta_path = _resume_paths(node_id)
+    pid = os.getpid()
+    tmp_pt = f"{pt_path}.tmp.{pid}"
+    tmp_meta = f"{meta_path}.tmp.{pid}"
+    try:
+        torch.save(payload, tmp_pt)
+        os.replace(tmp_pt, pt_path)
+        meta_out = dict(meta)
+        meta_out["updated_at"] = round(time.time(), 3)
+        with open(tmp_meta, "w", encoding="utf-8", newline="\n") as f:
+            json.dump(meta_out, f, ensure_ascii=False)
+        os.replace(tmp_meta, meta_path)
+        _send_h3cc_resume_updated(node_id, meta_out)
+        return meta_out
+    except Exception as e:
+        logging.warning("[H3-Context-Chain] Resume checkpoint save skipped: %s", e)
+        for tp in (tmp_pt, tmp_meta):
+            try:
+                if os.path.isfile(tp):
+                    os.remove(tp)
+            except Exception:
+                pass
+        return None
+
+
+def _load_resume_checkpoint(node_id):
+    pt_path, _ = _resume_paths(node_id)
+    if not os.path.isfile(pt_path):
+        return None
+    try:
+        try:
+            data = torch.load(pt_path, map_location="cpu", weights_only=False)
+        except TypeError:
+            data = torch.load(pt_path, map_location="cpu")
+        if isinstance(data, dict) and data.get("version") == 1:
+            return data
+    except Exception as e:
+        logging.warning("[H3-Context-Chain] Resume checkpoint read failed (%s); starting fresh.", e)
+    return None
+
+
+def _clear_resume_checkpoint(node_id, notify: bool = True):
+    pt_path, meta_path = _resume_paths(node_id)
+    removed = False
+    for fp in (pt_path, meta_path):
+        try:
+            if os.path.isfile(fp):
+                os.remove(fp)
+                removed = True
+        except Exception:
+            pass
+    if notify:
+        _send_h3cc_resume_updated(node_id, None)
+    return removed
+
+
+def _calc_audio_end_for_lat(e_lat: int, total_lat: int, total_aud: int) -> int:
+    if total_aud <= 0 or e_lat <= 0:
+        return 0
+    if e_lat >= total_lat:
+        return int(total_aud)
+    e_blk = max(0, (int(e_lat) - 2) // 5)
+    e_frame = e_blk * 17 + 5
+    return min(int(total_aud), max(1, int(round(e_frame * AUDIO_LATENT_FPS / FPS))))
+
+
 def _strip_minimax_refs(cond_list):
     """Return a copy of CONDITIONING with 'minimax_refs' removed (for optional lighter Pass 2)."""
     out = []
@@ -1040,6 +1174,25 @@ def _register_h3cc_routes():
             "default_lora": default_lora,
         })
 
+    @routes.get("/h3_context_chain/resume_status")
+    async def h3cc_resume_status(request):
+        nid = request.rel_url.query.get("node_id", "")
+        meta = _read_resume_meta(nid)
+        return _aiohttp_web.json_response({
+            "exists": bool(meta is not None),
+            "meta": meta,
+        })
+
+    @routes.post("/h3_context_chain/resume_clear")
+    async def h3cc_resume_clear(request):
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        nid = body.get("node_id", "") if isinstance(body, dict) else ""
+        removed = _clear_resume_checkpoint(nid, notify=True)
+        return _aiohttp_web.json_response({"ok": True, "removed": bool(removed)})
+
     routes.__h3cc_routes_registered = True
 
 
@@ -1125,6 +1278,10 @@ def _run_chained_ccw_pass(
     driven_audio_mode: bool = False,
     driven_audio_strength: float = 1.0,
     cond_windows=None,
+    resume_start_idx: int = 0,
+    resume_init_v=None,
+    resume_init_a=None,
+    on_window_done=None,
 ):
     """Sequential Chained Context Windows pass (no video overlap averaging, 1-window VRAM)."""
     import comfy.sample
@@ -1153,19 +1310,41 @@ def _run_chained_ccw_pass(
     windows = info["windows"]
     num_windows = len(windows)
 
-    out_v = full_v.detach().to("cpu", copy=True)
-    out_a = full_a.detach().to("cpu", copy=True) if full_a is not None else None
+    start_win = max(0, min(int(resume_start_idx or 0), num_windows))
+    if start_win > 0 and isinstance(resume_init_v, torch.Tensor) and tuple(resume_init_v.shape) == tuple(full_v.shape):
+        out_v = resume_init_v.detach().to(device="cpu", dtype=full_v.dtype, copy=True)
+    else:
+        start_win = 0
+        out_v = full_v.detach().to("cpu", copy=True)
+
+    if is_av and full_a is not None:
+        if start_win > 0 and isinstance(resume_init_a, torch.Tensor) and tuple(resume_init_a.shape) == tuple(full_a.shape):
+            out_a = resume_init_a.detach().to(device="cpu", dtype=full_a.dtype, copy=True)
+        else:
+            out_a = full_a.detach().to("cpu", copy=True)
+    else:
+        out_a = None
 
     num_conds = len(conditioning) if isinstance(conditioning, (list, tuple)) else 0
     v_mask_val = float(max(0.0, min(1.0, 1.0 - float(anchor_strength))))
     a_mask_val = float(max(0.0, min(1.0, 1.0 - float(audio_anchor_strength))))
 
-    prev_e_lat = 0
-    prev_e_aud = 0
+    if start_win > 0:
+        prev_e_lat = int(windows[start_win - 1][1])
+        prev_e_aud = _calc_audio_end_for_lat(prev_e_lat, total_lat, total_aud) if is_av else 0
+        logging.info(
+            "[H3-Context-Chain] %s RESUME from W%d/%d (skipped W1..W%d, prev_e_lat=%d, prev_e_aud=%d)",
+            stage_prefix, start_win + 1, num_windows, start_win, prev_e_lat, prev_e_aud,
+        )
+    else:
+        prev_e_lat = 0
+        prev_e_aud = 0
     dev = comfy.model_management.intermediate_device()
 
     try:
         for i, (s_lat, e_lat) in enumerate(windows):
+            if i < start_win:
+                continue
             _check_interrupted()
             s_blk = s_lat // 5
             e_blk = max(0, (e_lat - 2) // 5)
@@ -1302,6 +1481,11 @@ def _run_chained_ccw_pass(
             prev_e_aud = e_aud
 
             del res, res_v, res_a, win_samples, win_v, win_a, win_noise, noise_mask, guider
+            if callable(on_window_done):
+                try:
+                    on_window_done(i + 1, num_windows, out_v, out_a, prev_e_lat, prev_e_aud)
+                except Exception as cb_err:
+                    logging.warning("[H3-Context-Chain] Resume checkpoint callback warning: %s", cb_err)
             _maybe_soft_empty_cache(force=False)
     finally:
         _release_cloned_patcher(m, model)
@@ -1619,6 +1803,19 @@ class ComfyUIH3ContextChain:
     def VALIDATE_INPUTS(cls, **kwargs):
         return True
 
+    @classmethod
+    def IS_CHANGED(cls, prompts_state="{}", fuse_method="chained-ccw", unique_id=None, **kwargs):
+        if str(fuse_method) != "chained-ccw":
+            return ""
+        try:
+            parsed = json.loads(prompts_state) if isinstance(prompts_state, str) and prompts_state.strip() else {}
+            if isinstance(parsed, dict) and bool(parsed.get("resumeEnabled", False)):
+                meta = _read_resume_meta(unique_id)
+                return f"resume:{parsed.get('resumeFrom', 'auto')}:{meta.get('updated_at', time.time()) if meta else time.time()}"
+        except Exception:
+            pass
+        return ""
+
     RETURN_TYPES = ("IMAGE", "AUDIO", "FLOAT")
     RETURN_NAMES = ("image", "audio", "fps")
     FUNCTION = "execute"
@@ -1713,6 +1910,8 @@ class ComfyUIH3ContextChain:
 
         global_prompt = ""
         window_prompts = []
+        resume_enabled = False
+        resume_from = "auto"
         try:
             parsed = json.loads(prompts_state) if isinstance(prompts_state, str) and prompts_state.strip() else {}
             if isinstance(parsed, dict):
@@ -1720,9 +1919,46 @@ class ComfyUIH3ContextChain:
                 raw_w = parsed.get("windows", [])
                 if isinstance(raw_w, list):
                     window_prompts = [str(x or "") for x in raw_w]
+                resume_enabled = bool(parsed.get("resumeEnabled", False))
+                rf = str(parsed.get("resumeFrom", "auto") or "auto").strip()
+                if rf:
+                    resume_from = rf
         except Exception:
             global_prompt = ""
             window_prompts = []
+            resume_enabled = False
+            resume_from = "auto"
+
+        # Load & validate optional Resume checkpoint (Pass 1 chained-ccw only, toggle-gated)
+        use_ccw = str(fuse_method) == "chained-ccw"
+        resume_ckpt = None
+        if resume_enabled and use_ccw:
+            cand_ckpt = _load_resume_checkpoint(unique_id)
+            if cand_ckpt is not None:
+                if (
+                    int(cand_ckpt.get("w_px", -1)) == int(w_px)
+                    and int(cand_ckpt.get("h_px", -1)) == int(h_px)
+                    and int(cand_ckpt.get("aligned_frames", -1)) == int(aligned_frames)
+                    and int(cand_ckpt.get("total_lat", -1)) == int(info["total_lat"])
+                ):
+                    resume_ckpt = cand_ckpt
+                    logging.info(
+                        "[H3-Context-Chain] Resume checkpoint loaded (stage=%s, from=%s, p1=%s/%s, p2=%s/%s).",
+                        resume_ckpt.get("stage"),
+                        resume_from,
+                        resume_ckpt.get("p1_completed"),
+                        len(resume_ckpt.get("p1_windows") or []),
+                        resume_ckpt.get("p2_completed", 0),
+                        len(resume_ckpt.get("p2_windows") or []),
+                    )
+                else:
+                    logging.warning(
+                        "[H3-Context-Chain] Resume checkpoint geometry mismatch (saved %sx%s %sf vs current %sx%s %sf); starting fresh.",
+                        cand_ckpt.get("w_px"), cand_ckpt.get("h_px"), cand_ckpt.get("aligned_frames"),
+                        w_px, h_px, aligned_frames,
+                    )
+            else:
+                logging.info("[H3-Context-Chain] Resume enabled but no checkpoint found; starting fresh.")
 
         if prompt_global is not None:
             global_prompt = str(prompt_global)
@@ -2046,86 +2282,169 @@ class ComfyUIH3ContextChain:
 
         # 3. Pass 1 Sampling (20% -> 58%)
         _check_interrupted()
-        p1_model = model
-        if use_opsd:
-            try:
-                p1_model = _apply_codecopsd_lora_patch(model, codecopsd_lora)
-                logging.info("[H3-Context-Chain] Applied optional CodecOPSD LoRA patch for Pass 1.")
-            except Exception as e:
-                if _is_interrupt_exc(e):
-                    raise
-                logging.warning("[H3-Context-Chain] CodecOPSD LoRA patch failed (%s); running Pass 1 with base model.", e)
-                p1_model = model
-
         sampler = comfy.samplers.sampler_object(sampler_name)
-        sigmas_p1 = _calculate_sigmas(p1_model, scheduler, int(steps), 1.0)
-        use_ccw = str(fuse_method) == "chained-ccw"
 
-        try:
-            if use_none:
-                _send_h3cc_progress(unique_id, "Sampling (Single)...", 0.25, 0, 1)
-                pass1_latent = _run_single_pass(
-                    model=p1_model,
-                    conditioning=combined_cond,
-                    latent_image=latent,
-                    base_seed=int(noise_seed),
-                    sampler=sampler,
-                    sigmas=sigmas_p1,
-                    driven_audio_mode=bool(use_driven_audio),
-                    driven_audio_strength=float(audio_driven_strength),
-                )
-            elif use_ccw:
-                pass1_latent = _run_chained_ccw_pass(
-                    model=p1_model,
-                    conditioning=combined_cond,
-                    latent_image=latent,
-                    base_seed=int(noise_seed),
-                    sampler=sampler,
-                    sigmas=sigmas_p1,
-                    context_length=aligned_ctx_len,
-                    context_overlap=aligned_ctx_ov,
-                    anchor_strength=float(anchor_strength),
-                    audio_anchor_strength=float(audio_anchor_strength),
-                    audio_crossfade=int(audio_crossfade),
-                    seed_offset_per_window=bool(seed_offset_per_window),
-                    unique_id=unique_id,
-                    stage_prefix="Sampling",
-                    prog_start=0.20,
-                    prog_end=0.58,
-                    driven_audio_mode=bool(use_driven_audio),
-                    driven_audio_strength=float(audio_driven_strength),
-                    cond_windows=windows,
-                )
-            else:
-                _send_h3cc_progress(unique_id, "Sampling...", 0.25, -1, num_windows)
-                pass1_latent = _run_native_cw_pass(
-                    model=p1_model,
-                    conditioning=combined_cond,
-                    latent_image=latent,
-                    base_seed=int(noise_seed),
-                    sampler=sampler,
-                    sigmas=sigmas_p1,
-                    ctx_len_lat=ctx_len_lat,
-                    ctx_ov_lat=ctx_ov_lat,
-                    fuse_method=str(fuse_method),
-                    freenoise=bool(freenoise),
-                    driven_audio_mode=bool(use_driven_audio),
-                    driven_audio_strength=float(audio_driven_strength),
-                )
-        finally:
-            if p1_model is not model:
-                _release_cloned_patcher(p1_model, model)
-            p1_model = None
+        # Decide whether Pass 1 can be skipped or resumed from a saved checkpoint
+        skip_pass1 = False
+        p1_resume_idx = 0
+        p1_resume_v = None
+        p1_resume_a = None
+        if resume_ckpt is not None:
+            ck_stage = str(resume_ckpt.get("stage", ""))
+            ck_p1_wins = [tuple(x) for x in (resume_ckpt.get("p1_windows") or [])]
+            ck_p1_done = int(resume_ckpt.get("p1_completed", 0) or 0)
+            ck_p1_v = resume_ckpt.get("p1_out_v")
+            ck_p1_a = resume_ckpt.get("p1_out_a")
 
-        # Preserve clean Pass 1 audio latent on CPU and immediately release Pass 1 wrapper
-        # (prevents 2nd-pass AAC NaN corruption AND avoids pinning Pass 1 video latent during Pass 2)
-        p1_samples = pass1_latent["samples"]
-        if isinstance(p1_samples, comfy.nested_tensor.NestedTensor):
-            p1_v, p1_a = p1_samples.unbind()
+            if resume_from == "pass2" and ck_stage in ("pass1_done", "pass2_ccw") and isinstance(ck_p1_v, torch.Tensor):
+                skip_pass1 = True
+            elif resume_from == "auto" and ck_stage in ("pass1_done", "pass2_ccw") and isinstance(ck_p1_v, torch.Tensor):
+                skip_pass1 = True
+            elif use_ccw and ck_p1_wins == list(windows) and isinstance(ck_p1_v, torch.Tensor):
+                if resume_from == "auto":
+                    if 0 < ck_p1_done < num_windows:
+                        p1_resume_idx = ck_p1_done
+                        p1_resume_v = ck_p1_v
+                        p1_resume_a = ck_p1_a
+                elif resume_from.startswith("p1_w"):
+                    try:
+                        req_w = int(resume_from[4:])
+                    except Exception:
+                        req_w = 1
+                    # 1-indexed window k means W1..W{k-1} are kept, resume from index k-1
+                    if 2 <= req_w <= min(num_windows, ck_p1_done + 1):
+                        p1_resume_idx = req_w - 1
+                        p1_resume_v = ck_p1_v
+                        p1_resume_a = ck_p1_a
+
+        if skip_pass1:
+            _send_h3cc_progress(unique_id, "Resumed (Pass 1 skipped)", 0.58, -1, num_windows)
+            logging.info("[H3-Context-Chain] Resume: skipped Pass 1 using saved checkpoint (stage=%s).", resume_ckpt.get("stage"))
+            p1_v = resume_ckpt["p1_out_v"].detach().to(device=comfy.model_management.intermediate_device(), copy=True)
+            p1_a_cpu = (
+                resume_ckpt["p1_out_a"].detach().to("cpu", copy=True)
+                if isinstance(resume_ckpt.get("p1_out_a"), torch.Tensor)
+                else None
+            )
+            del latent
         else:
-            p1_v, p1_a = p1_samples, None
-        p1_a_cpu = p1_a.detach().to("cpu") if isinstance(p1_a, torch.Tensor) else p1_a
-        del pass1_latent, p1_samples, p1_a, latent
+            p1_model = model
+            if use_opsd:
+                try:
+                    p1_model = _apply_codecopsd_lora_patch(model, codecopsd_lora)
+                    logging.info("[H3-Context-Chain] Applied optional CodecOPSD LoRA patch for Pass 1.")
+                except Exception as e:
+                    if _is_interrupt_exc(e):
+                        raise
+                    logging.warning("[H3-Context-Chain] CodecOPSD LoRA patch failed (%s); running Pass 1 with base model.", e)
+                    p1_model = model
+
+            sigmas_p1 = _calculate_sigmas(p1_model, scheduler, int(steps), 1.0)
+
+            def _on_p1_ccw_win_done(done_cnt, total_cnt, cur_out_v, cur_out_a, cur_e_lat, cur_e_aud):
+                is_done = done_cnt >= total_cnt
+                st_name = "pass1_done" if is_done else "pass1_ccw"
+                meta = {
+                    "stage": st_name,
+                    "w_px": int(w_px),
+                    "h_px": int(h_px),
+                    "aligned_frames": int(aligned_frames),
+                    "p1_completed": int(done_cnt),
+                    "p1_total": int(total_cnt),
+                    "p2_completed": 0,
+                    "p2_total": 0,
+                }
+                payload = {
+                    "version": 1,
+                    "stage": st_name,
+                    "w_px": int(w_px),
+                    "h_px": int(h_px),
+                    "aligned_frames": int(aligned_frames),
+                    "total_lat": int(info["total_lat"]),
+                    "p1_ctx_len": int(aligned_ctx_len),
+                    "p1_ctx_ov": int(aligned_ctx_ov),
+                    "p1_windows": [list(x) for x in windows],
+                    "p1_completed": int(done_cnt),
+                    "p1_out_v": cur_out_v.detach().to("cpu"),
+                    "p1_out_a": cur_out_a.detach().to("cpu") if isinstance(cur_out_a, torch.Tensor) else None,
+                    "p1_prev_e_lat": int(cur_e_lat),
+                    "p1_prev_e_aud": int(cur_e_aud),
+                }
+                _save_resume_checkpoint(unique_id, payload, meta)
+
+            try:
+                if use_none:
+                    _send_h3cc_progress(unique_id, "Sampling (Single)...", 0.25, 0, 1)
+                    pass1_latent = _run_single_pass(
+                        model=p1_model,
+                        conditioning=combined_cond,
+                        latent_image=latent,
+                        base_seed=int(noise_seed),
+                        sampler=sampler,
+                        sigmas=sigmas_p1,
+                        driven_audio_mode=bool(use_driven_audio),
+                        driven_audio_strength=float(audio_driven_strength),
+                    )
+                elif use_ccw:
+                    pass1_latent = _run_chained_ccw_pass(
+                        model=p1_model,
+                        conditioning=combined_cond,
+                        latent_image=latent,
+                        base_seed=int(noise_seed),
+                        sampler=sampler,
+                        sigmas=sigmas_p1,
+                        context_length=aligned_ctx_len,
+                        context_overlap=aligned_ctx_ov,
+                        anchor_strength=float(anchor_strength),
+                        audio_anchor_strength=float(audio_anchor_strength),
+                        audio_crossfade=int(audio_crossfade),
+                        seed_offset_per_window=bool(seed_offset_per_window),
+                        unique_id=unique_id,
+                        stage_prefix="Sampling",
+                        prog_start=0.20,
+                        prog_end=0.58,
+                        driven_audio_mode=bool(use_driven_audio),
+                        driven_audio_strength=float(audio_driven_strength),
+                        cond_windows=windows,
+                        resume_start_idx=p1_resume_idx,
+                        resume_init_v=p1_resume_v,
+                        resume_init_a=p1_resume_a,
+                        on_window_done=_on_p1_ccw_win_done,
+                    )
+                else:
+                    _send_h3cc_progress(unique_id, "Sampling...", 0.25, -1, num_windows)
+                    pass1_latent = _run_native_cw_pass(
+                        model=p1_model,
+                        conditioning=combined_cond,
+                        latent_image=latent,
+                        base_seed=int(noise_seed),
+                        sampler=sampler,
+                        sigmas=sigmas_p1,
+                        ctx_len_lat=ctx_len_lat,
+                        ctx_ov_lat=ctx_ov_lat,
+                        fuse_method=str(fuse_method),
+                        freenoise=bool(freenoise),
+                        driven_audio_mode=bool(use_driven_audio),
+                        driven_audio_strength=float(audio_driven_strength),
+                    )
+            finally:
+                if p1_model is not model:
+                    _release_cloned_patcher(p1_model, model)
+                p1_model = None
+                p1_resume_v = None
+                p1_resume_a = None
+
+            # Preserve clean Pass 1 audio latent on CPU and immediately release Pass 1 wrapper
+            # (prevents 2nd-pass AAC NaN corruption AND avoids pinning Pass 1 video latent during Pass 2)
+            p1_samples = pass1_latent["samples"]
+            if isinstance(p1_samples, comfy.nested_tensor.NestedTensor):
+                p1_v, p1_a = p1_samples.unbind()
+            else:
+                p1_v, p1_a = p1_samples, None
+            p1_a_cpu = p1_a.detach().to("cpu") if isinstance(p1_a, torch.Tensor) else p1_a
+            del pass1_latent, p1_samples, p1_a, latent
+
+
 
         video_tensor_for_decode = p1_v
 
@@ -2141,16 +2460,86 @@ class ComfyUIH3ContextChain:
             up_w = max(CANVAS_MULTIPLE, round((w_px * float(upscale_scale)) / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
             up_h = max(CANVAS_MULTIPLE, round((h_px * float(upscale_scale)) / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
 
-            # Separate video latent -> upscale -> re-concat with Pass 1 audio latent
-            (up_v_dict,) = _call_comfy_node(
-                "MiniMaxH3LatentUpscaleWithModel",
-                model=latent_upscale_model,
-                samples={"samples": p1_v},
-                width=int(up_w),
-                height=int(up_h),
-            )
-            up_v_tensor = up_v_dict["samples"]
-            del p1_v, video_tensor_for_decode, up_v_dict
+            # Resolve Pass 2 window schedule up front so we can check Pass 2 CCW resume eligibility
+            raw_p2_fuse = str(upscale_fuse_method or "same").strip()
+            p2_fuse = str(fuse_method) if raw_p2_fuse in ("", "same", "None") else raw_p2_fuse
+            p2_ctx_len = aligned_ctx_len
+            p2_ctx_ov = aligned_ctx_ov
+            p2_ctx_len_lat = ctx_len_lat
+            p2_ctx_ov_lat = ctx_ov_lat
+
+            p2_vram_cap = _calc_pass2_vram_cap_frames(up_w, up_h)
+            if p2_vram_cap > 0 and aligned_frames > p2_vram_cap:
+                if p2_fuse == "none" and raw_p2_fuse in ("", "same", "None"):
+                    p2_fuse = "chained-ccw"
+                    p2_ctx_len = p2_vram_cap
+                    p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
+                    logging.info(
+                        "[H3-Context-Chain] Pass 2 VRAM guard: switched 'same(none)' -> 'chained-ccw' "
+                        "(len=%df, ov=%d->%df) for %dx%d (%df).",
+                        p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h, aligned_frames,
+                    )
+                elif p2_fuse != "none" and p2_ctx_len > p2_vram_cap:
+                    p2_ctx_len = p2_vram_cap
+                    p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
+                    logging.info(
+                        "[H3-Context-Chain] Pass 2 VRAM guard: capped context_length %d -> %df "
+                        "(ov %d -> %df) for %dx%d.",
+                        aligned_ctx_len, p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h,
+                    )
+                p2_info = compute_h3_static_windows(aligned_frames, p2_ctx_len, p2_ctx_ov)
+                p2_ctx_len = p2_info["aligned_ctx_len"]
+                p2_ctx_ov = p2_info["aligned_ctx_ov"]
+                p2_ctx_len_lat = p2_info["ctx_len_lat"]
+                p2_ctx_ov_lat = p2_info["ctx_ov_lat"]
+                p2_windows = p2_info["windows"]
+            else:
+                p2_windows = info["windows"]
+
+            p2_use_none = p2_fuse == "none"
+            p2_use_ccw = p2_fuse == "chained-ccw"
+            p2_num_windows = 1 if p2_use_none else len(p2_windows)
+
+            # Check if we can resume Pass 2 CCW directly from saved upscaled buffer (skips LatentUpscaleModel too)
+            p2_resume_idx = 0
+            p2_resume_v = None
+            if (
+                skip_pass1
+                and resume_ckpt is not None
+                and resume_from == "auto"
+                and p2_use_ccw
+                and str(resume_ckpt.get("stage", "")) == "pass2_ccw"
+                and int(resume_ckpt.get("up_w", -1)) == int(up_w)
+                and int(resume_ckpt.get("up_h", -1)) == int(up_h)
+                and [tuple(x) for x in (resume_ckpt.get("p2_windows") or [])] == list(p2_windows)
+                and isinstance(resume_ckpt.get("p2_out_v"), torch.Tensor)
+            ):
+                ck_p2_done = int(resume_ckpt.get("p2_completed", 0) or 0)
+                if 0 < ck_p2_done < p2_num_windows:
+                    p2_resume_idx = ck_p2_done
+                    p2_resume_v = resume_ckpt["p2_out_v"]
+
+            # Keep CPU copy of p1_v so Pass 2 checkpoints remain rewindable to Pass 2 start
+            p1_v_cpu_for_ckpt = p1_v.detach().to("cpu")
+
+            if p2_resume_idx > 0 and p2_resume_v is not None:
+                up_v_tensor = p2_resume_v.detach().to(device=comfy.model_management.intermediate_device(), copy=True)
+                logging.info(
+                    "[H3-Context-Chain] Resume: loaded Pass 2 upscaled buffer (skipping LatentUpscaleModel, resuming W%d/%d).",
+                    p2_resume_idx + 1, p2_num_windows,
+                )
+                del p1_v, video_tensor_for_decode
+            else:
+                # Separate video latent -> upscale -> re-concat with Pass 1 audio latent
+                (up_v_dict,) = _call_comfy_node(
+                    "MiniMaxH3LatentUpscaleWithModel",
+                    model=latent_upscale_model,
+                    samples={"samples": p1_v},
+                    width=int(up_w),
+                    height=int(up_h),
+                )
+                up_v_tensor = up_v_dict["samples"]
+                del p1_v, video_tensor_for_decode, up_v_dict
 
             if p1_a_cpu is not None:
                 p1_a_aligned = (
@@ -2175,51 +2564,49 @@ class ComfyUIH3ContextChain:
 
                 sigmas_p2 = _calculate_sigmas(p2_model, scheduler, int(upscale_steps), float(upscale_denoise))
                 if sigmas_p2.numel() > 1:
-                    raw_p2_fuse = str(upscale_fuse_method or "same").strip()
-                    p2_fuse = str(fuse_method) if raw_p2_fuse in ("", "same", "None") else raw_p2_fuse
-                    p2_ctx_len = aligned_ctx_len
-                    p2_ctx_ov = aligned_ctx_ov
-                    p2_ctx_len_lat = ctx_len_lat
-                    p2_ctx_ov_lat = ctx_ov_lat
-
-                    p2_vram_cap = _calc_pass2_vram_cap_frames(up_w, up_h)
-                    if p2_vram_cap > 0 and aligned_frames > p2_vram_cap:
-                        if p2_fuse == "none" and raw_p2_fuse in ("", "same", "None"):
-                            p2_fuse = "chained-ccw"
-                            p2_ctx_len = p2_vram_cap
-                            p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
-                            logging.info(
-                                "[H3-Context-Chain] Pass 2 VRAM guard: switched 'same(none)' -> 'chained-ccw' "
-                                "(len=%df, ov=%d->%df) for %dx%d (%df).",
-                                p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h, aligned_frames,
-                            )
-                        elif p2_fuse != "none" and p2_ctx_len > p2_vram_cap:
-                            p2_ctx_len = p2_vram_cap
-                            p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
-                            logging.info(
-                                "[H3-Context-Chain] Pass 2 VRAM guard: capped context_length %d -> %df "
-                                "(ov %d -> %df) for %dx%d.",
-                                aligned_ctx_len, p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h,
-                            )
-                        p2_info = compute_h3_static_windows(aligned_frames, p2_ctx_len, p2_ctx_ov)
-                        p2_ctx_len = p2_info["aligned_ctx_len"]
-                        p2_ctx_ov = p2_info["aligned_ctx_ov"]
-                        p2_ctx_len_lat = p2_info["ctx_len_lat"]
-                        p2_ctx_ov_lat = p2_info["ctx_ov_lat"]
-                        p2_windows_len = len(p2_info["windows"])
-                    else:
-                        p2_windows_len = len(info["windows"])
-
-                    p2_use_none = p2_fuse == "none"
-                    p2_use_ccw = p2_fuse == "chained-ccw"
-                    p2_num_windows = 1 if p2_use_none else p2_windows_len
-
                     # Strip minimax_refs in Pass 2 when requested (or when Pass 1 used CodecOPSD pruned refs on base model)
                     if bool(strip_refs_pass2) or use_opsd:
                         p2_cond = _strip_minimax_refs(combined_cond)
                         logging.info("[H3-Context-Chain] Pass 2 running without minimax_refs (strip_refs_pass2=%s, codecopsd=%s).", bool(strip_refs_pass2), use_opsd)
                     else:
                         p2_cond = combined_cond
+
+                    def _on_p2_ccw_win_done(done_cnt, total_cnt, cur_out_v, cur_out_a, cur_e_lat, cur_e_aud):
+                        meta = {
+                            "stage": "pass2_ccw",
+                            "w_px": int(w_px),
+                            "h_px": int(h_px),
+                            "up_w": int(up_w),
+                            "up_h": int(up_h),
+                            "aligned_frames": int(aligned_frames),
+                            "p1_completed": int(num_windows),
+                            "p1_total": int(num_windows),
+                            "p2_completed": int(done_cnt),
+                            "p2_total": int(total_cnt),
+                        }
+                        payload = {
+                            "version": 1,
+                            "stage": "pass2_ccw",
+                            "w_px": int(w_px),
+                            "h_px": int(h_px),
+                            "aligned_frames": int(aligned_frames),
+                            "total_lat": int(info["total_lat"]),
+                            "p1_ctx_len": int(aligned_ctx_len),
+                            "p1_ctx_ov": int(aligned_ctx_ov),
+                            "p1_windows": [list(x) for x in windows],
+                            "p1_completed": int(num_windows),
+                            "p1_out_v": p1_v_cpu_for_ckpt,
+                            "p1_out_a": p1_a_cpu,
+                            "up_w": int(up_w),
+                            "up_h": int(up_h),
+                            "p2_ctx_len": int(p2_ctx_len),
+                            "p2_ctx_ov": int(p2_ctx_ov),
+                            "p2_windows": [list(x) for x in p2_windows],
+                            "p2_completed": int(done_cnt),
+                            "p2_out_v": cur_out_v.detach().to("cpu"),
+                            "p2_prev_e_lat": int(cur_e_lat),
+                        }
+                        _save_resume_checkpoint(unique_id, payload, meta)
 
                     if p2_use_none:
                         _send_h3cc_progress(unique_id, "Upscaling (Single)...", 0.65, 0, 1)
@@ -2254,6 +2641,10 @@ class ComfyUIH3ContextChain:
                             driven_audio_mode=bool(use_driven_audio),
                             driven_audio_strength=float(audio_driven_strength),
                             cond_windows=windows,
+                            resume_start_idx=p2_resume_idx,
+                            resume_init_v=p2_resume_v,
+                            resume_init_a=None,
+                            on_window_done=_on_p2_ccw_win_done if use_ccw else None,
                         )
                     else:
                         _send_h3cc_progress(unique_id, "Upscaling...", 0.65, -1, p2_num_windows)
@@ -2284,6 +2675,9 @@ class ComfyUIH3ContextChain:
                 p2_model = None
 
         del combined_cond
+        resume_ckpt = None
+        if "p1_v_cpu_for_ckpt" in locals():
+            del p1_v_cpu_for_ckpt
         _unload_models_for_phase("Sampling -> VAE Decode")
 
         # 5. VAE Decoding (80% -> 90%) — pass video-only tensor to VAEDecode
@@ -2345,6 +2739,8 @@ class ComfyUIH3ContextChain:
                 threshold=float(deflicker_threshold),
             )
 
+        if use_ccw:
+            _clear_resume_checkpoint(unique_id, notify=True)
         _send_h3cc_progress(unique_id, "Completed", 1.0, -1, num_windows)
         return {
             "ui": {
@@ -2358,6 +2754,7 @@ class ComfyUIH3ContextChain:
                     "from_duration_in": bool(from_duration_in),
                     "from_ctx_len_in": bool(from_ctx_len_in),
                     "from_overlap_in": bool(from_overlap_in),
+                    "resume_cleared": bool(use_ccw),
                 }]
             },
             "result": (images, audio_out, float(FPS)),

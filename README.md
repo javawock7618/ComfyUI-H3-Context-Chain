@@ -97,7 +97,7 @@ A drop-in **`MODEL -> MODEL`** replacement for ComfyUI's native `MiniMaxH3Contex
   * Zero CodecOPSD source code is bundled (preserving this pack's **GPL-3.0** license). At runtime, the node checks `NODE_CLASS_MAPPINGS` via `GET /h3_context_chain/codecopsd_status` and automatically disables the UI controls when the official [`Kiteretsu77/CodecOPSD`](https://github.com/Kiteretsu77/CodecOPSD) nodes are not installed.
   * When installed and enabled, Pass 1 delegates Ref2VA encoding and LoRA patching dynamically to the official CodecOPSD nodes, while Pass 2 cleanly runs on the unpatched base model without pruned `minimax_refs`.
 
-### 6. v0.3.1 – v0.3.5 Updates
+### 6. v0.3.1 – v0.3.6 Updates
 * **v0.3.1 — Auto-Disable CodecOPSD in `chained-ccw` Mode**: Automatically disables CodecOPSD (both backend execution and UI controls) when `Fuse = chained-ccw` to prevent pruned reference tokens from losing against fixed overlap anchors.
 * **v0.3.2 — Pass 2 VRAM Guard (`<= 25 GB` GPUs) & Chunked Video Resizing**: Adds automatic Pass 2 `context_length` capping for 16 GB (`73f` / `90f`) and 24 GB (`90f` / `107f`) GPUs at high resolutions (`>= 1.2 MP`), switches `Up Fuse = same(none)` to `chained-ccw` during Pass 2 when needed, resizes `ref_video` in 64-frame chunks into a preallocated buffer, and runs `gc.collect()` after audio decode release.
 * **v0.3.3 — Proportional Overlap Scaling in Pass 2 VRAM Guard**: Fixes excessive window fragmentation (e.g., 36 windows on 28s FHD with `175/73` settings) caused by capping `context_length` to `90f` while leaving `context_overlap` at `73f`. Introduces `_calc_pass2_guard_overlap()` to cap overlap to ~1/3 of the guarded window length on H3's `17k + 5` grid (`73f -> 22f`, `90f -> 22f`, `107f -> 39f`, `124f -> 39f`), cutting 28s FHD Pass 2 from 36 windows down to 10 windows on 24 GB GPUs (13 windows on 16 GB GPUs).
@@ -109,6 +109,9 @@ A drop-in **`MODEL -> MODEL`** replacement for ComfyUI's native `MiniMaxH3Contex
 * **v0.3.5 — CodecOPSD V1.5 Bridge Update & `chained-ccw` Unlock**:
   * **Latest CodecOPSD V1.5 Compatibility**: Strictly targets `CodecOPSDRef2VAEncode` and `CodecOPSDLoRA` (ignoring newly bundled `FastSaveVideoCodecOPSD` and MiniMax-H3-Image nodes), prioritizes V1.5 Ref2VA LoRAs (`codecopsd_minimax_h3_ref2va_v1.5.safetensors`), passes `lora_scope="auto"` (all-token V1.5 / ref-only V1.0), and maps `Ref Size` (`max` / `match`) to CodecOPSD's new `picture_size` (`Adjusted (CodecOPSD)` / `Official setting`).
   * **Unlocked CodecOPSD in `chained-ccw` Mode**: Because CodecOPSD V1.5 applies its LoRA across all tokens (`lora_scope="all"`) and provides large speedups when `ref_video` inputs are connected, removed the forced block in `chained-ccw` mode (default remains `OFF`; recommended with V1.5 LoRA + `ref_video`, disable if image-only CCW shows reference drift).
+* **v0.3.6 — Window-Level Resume Checkpoint (Toggle Mode + Auto-Delete)**:
+  * **Automatic Per-Window Checkpointing (`temp/h3cc_resume/`)**: Atomically saves CPU latent checkpoints after each completed Pass 1 CCW window, and after each Pass 2 CCW window when Pass 1 uses `chained-ccw` (disabled & greyed out when `Fuse != chained-ccw`).
+  * **Toggle-Gated Resume & Rewind (`Resume` / `Resume From` / `Clear`)**: Enable `Resume` (default `OFF` to prevent accidental stale resumes) after interrupting a long run to continue from the next window—or rewind to an earlier Pass 1 window (`Rewind -> P1 Wk`) or `Pass 2 (Start)`—while editing prompts or seed for remaining windows. Automatically deletes the checkpoint and resets `Resume` to `OFF` upon full completion.
 
 ---
 

@@ -96,7 +96,7 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
   * ライセンス整合性（本パックは **GPL-3.0**）を保つため、CodecOPSD のソースコードは **1 行も同梱していません**。実行時・UI 起動時に `GET /h3_context_chain/codecopsd_status` で公式 [`Kiteretsu77/CodecOPSD`](https://github.com/Kiteretsu77/CodecOPSD) の導入有無を動的チェックし、未導入環境では UI 項目を自動でグレーアウトします。
   * 導入済みかつ ON のときは、Pass 1 のみ公式 CodecOPSD のコンディショナーと専用 LoRA パッチを動的呼び出しし、Pass 2 は未パッチの元モデル（`minimax_refs` 除外）で安全に実行します。
 
-### 6. v0.3.1 〜 v0.3.5 更新内容
+### 6. v0.3.1 〜 v0.3.6 更新内容
 * **v0.3.1 — `chained-ccw` モード時の CodecOPSD 自動オフ**：間引き済み参照トークンと固定オーバーラップアンカーの競合による参照再現性・プロンプト追従性の低下を防ぐため、`Fuse = chained-ccw` 選択時は CodecOPSD を UI・バックエンドの両方で自動無効化します。
 * **v0.3.2 — Pass 2 VRAM ガード（25 GB 以下 GPU）＆参照動画チャンク処理**：16 GB（`73f` / `90f`）・24 GB（`90f` / `107f`）GPU で高解像度（`>= 1.2 MP`）の Pass 2 を行う際に `context_length` を自動上限キャップし、`Up Fuse = same(none)` の場合は自動で `chained-ccw` 分割へ切り替えます。あわせて `ref_video` の 64 フレームチャンク・リサイズと音声デコード解放後の `gc.collect()` を導入しています。
 * **v0.3.3 — Pass 2 VRAM ガード時の Overlap 自動連動縮小**：28 秒 FHD・`175/73` 設定などで Pass 2 の `context_length` だけが `90f` に縮まり、`context_overlap = 73f` が取り残されて 36 ウィンドウに細分化されていた不具合を修正しました。`_calc_pass2_guard_overlap()` を追加し、H3 格子（`17k + 5`）上で `Overlap` を実効ウィンドウ長の約 1/3 以下（`73f -> 22f` / `90f -> 22f` / `107f -> 39f` / `124f -> 39f`）へ自動縮小します（28 秒 FHD が 24 GB GPU で **36 → 10 ウィンドウ**、16 GB GPU で **13 ウィンドウ** に収まります）。
@@ -108,6 +108,9 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
 * **v0.3.5 — CodecOPSD V1.5 対応 ＆ `chained-ccw` 併用解禁**：
   * **最新 CodecOPSD V1.5 スキーマ対応**：同梱が増えた `FastSaveVideoCodecOPSD` や MiniMax-H3-Image 用ノードを誤検出しないよう `CodecOPSDRef2VAEncode` / `CodecOPSDLoRA` を厳密に特定し、V1.5 LoRA（`codecopsd_minimax_h3_ref2va_v1.5.safetensors`）を優先自動選択＋`lora_scope="auto"`（V1.5 は全トークン、V1.0 は参照行のみ）で呼び出します。`Ref Size`（`max` / `match`）も新設の `picture_size`（`Adjusted (CodecOPSD)` / `Official setting`）へ自動マッピングします。
   * **`chained-ccw` での CodecOPSD 併用解禁**：V1.5 の全トークン適用（`lora_scope="all"`）により整合性が向上したため、`Fuse = chained-ccw` 時の強制ブロック（UI グレーアウト）を解除しました（既定は `OFF` のまま。`ref_video` 併用時の長尺 CCW では高速化メリットが大きく、参照画像のみの CCW で顔・服装のズレが出る場合は `OFF` を推奨）。
+* **v0.3.6 — ウィンドウ単位レジューム機能（トグル方式＋完走時自動削除）**：
+  * **ウィンドウ完了ごとの自動チェックポイント保存（`temp/h3cc_resume/`）**：Pass 1 CCW の各ウィンドウ完了時、および Pass 1 が `chained-ccw` のときの Pass 2 CCW 各ウィンドウ完了時に CPU Latent をアトミック保存します（`Fuse != chained-ccw` のときは自動グレーアウト・無効化）。
+  * **トグル式レジューム＆任意ウィンドウ巻き戻し（`Resume` / `Resume From` / `Clear`）**：通常時は `Resume = OFF`（誤爆防止）。長尺生成を途中で中断した後、残りウィンドウのプロンプトやシードを修正して `Resume` を ON にすると、確定済みウィンドウをスキップして続きから Pass 2・デコードまで完走できます（`Rewind -> P1 Wk` や `Pass 2 (Start)` への巻き戻しにも対応）。正常完走するとチェックポイントを自動削除し、`Resume` も自動で OFF へ戻ります。
 
 ---
 
