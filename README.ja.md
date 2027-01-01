@@ -97,7 +97,7 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
   * ライセンス整合性（本パックは **GPL-3.0**）を保つため、CodecOPSD のソースコードは **1 行も同梱していません**。実行時・UI 起動時に `GET /h3_context_chain/codecopsd_status` で公式 [`Kiteretsu77/CodecOPSD`](https://github.com/Kiteretsu77/CodecOPSD) の導入有無を動的チェックし、未導入環境では UI 項目を自動でグレーアウトします。
   * 導入済みかつ ON のときは、Pass 1 のみ公式 CodecOPSD のコンディショナーと専用 LoRA パッチを動的呼び出しし、Pass 2 は未パッチの元モデル（`minimax_refs` 除外）で安全に実行します。
 
-### 6. v0.3.1 〜 v0.4.0 更新内容
+### 6. v0.3.1 〜 v0.4.1 更新内容
 * **v0.3.1 — `chained-ccw` モード時の CodecOPSD 自動オフ**：間引き済み参照トークンと固定オーバーラップアンカーの競合による参照再現性・プロンプト追従性の低下を防ぐため、`Fuse = chained-ccw` 選択時は CodecOPSD を UI・バックエンドの両方で自動無効化します。
 * **v0.3.2 — Pass 2 VRAM ガード（25 GB 以下 GPU）＆参照動画チャンク処理**：16 GB（`73f` / `90f`）・24 GB（`90f` / `107f`）GPU で高解像度（`>= 1.2 MP`）の Pass 2 を行う際に `context_length` を自動上限キャップし、`Up Fuse = same(none)` の場合は自動で `chained-ccw` 分割へ切り替えます。あわせて `ref_video` の 64 フレームチャンク・リサイズと音声デコード解放後の `gc.collect()` を導入しています。
 * **v0.3.3 — Pass 2 VRAM ガード時の Overlap 自動連動縮小**：28 秒 FHD・`175/73` 設定などで Pass 2 の `context_length` だけが `90f` に縮まり、`context_overlap = 73f` が取り残されて 36 ウィンドウに細分化されていた不具合を修正しました。`_calc_pass2_guard_overlap()` を追加し、H3 格子（`17k + 5`）上で `Overlap` を実効ウィンドウ長の約 1/3 以下（`73f -> 22f` / `90f -> 22f` / `107f -> 39f` / `124f -> 39f`）へ自動縮小します（28 秒 FHD が 24 GB GPU で **36 → 10 ウィンドウ**、16 GB GPU で **13 ウィンドウ** に収まります）。
@@ -119,6 +119,9 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
   * **2 カラム `⇆ Side` / `⇅ Stack` レイアウト**：左にパラメータ・プレビュー・サンプラー、右にタイムライン・ウィンドウ別プロンプトを配置する 2 カラム表示を標準採用。中央スプリッターのドラッグ（`34%〜70%`・ダブルクリックでリセット）およびトップバーの 1 クリック切替に対応しています。
   * **ウィンドウ単位 2 層キャッシュ ＆ 永続保存 `ComfyUI/user/h3cc_cache/`**：コンディショニングキャッシュをプロンプト非依存の共有 Ref2VA（`refs_`、ディスクには軽量な `ref_blocks` のみ保存）とウィンドウ別 CLIP（`win_`）へ分離し、1 ウィンドウのプロンプト変更時に参照素材や他ウィンドウの再エンコードをスキップします。ディスクキャッシュ（`cond_cache/`）とレジュームチェックポイント（`resume/`）を `temp/` から永続領域 **`ComfyUI/user/h3cc_cache/`** へ移行し、`fsync` ＋アトミック置換によりクラッシュ・再起動・起動時 temp 掃除でも消失しないよう強化しました。
   * **DiT 常駐保持・選択的アンロード＆計測ログ**：Pass 1 開始前に非対象モデル（`Qwen3-VL` / `VAE`）を確実にアンロードする一方、Pass 1 → Pass 2 で同一ベースモデルを使う場合は DiT を VRAM に保持（`keep_model_loaded=True`）して再ロードロスを解消。`strip_refs_pass2=True` 時の Pass 2 VRAM ガード上限も見直し（24 GB GPU で 5 秒 124f FHD を 1 ウィンドウ完走可能）、中断例外のクリーン処理とフェーズ別実行時間ログ（`Cond | Pass1 | Pass2 | VAE | Deflicker | Total`）を追加しました。
+* **v0.4.1 — スタンドアロン版 `chained-ccw` のパック済みプレビューコールバック＆2 ウィンドウ目マスクデバイス修正**：
+  * **ウィンドウ形状対応プレビューコールバック（`_ccw_window_callback`）**：ComfyUI 0.49+/0.50+ の `CFGGuider.sample()` がフル尺 `latent_shapes` を閉じ込めたプレビュー用クロージャを生成するため、`ComfyUI-H3-Context-Chain (Standalone)` の 1 ステップ目で `unpack_latents` が形状不一致で落ちていた不具合を修正しました。パック済み AV Latent 実行時は現在のウィンドウ形状 `win_shapes` で安全に展開するコールバックへ差し替えます。
+  * **ウィンドウ用 `denoise_mask` のデバイス自動転送（`_move_mask_to_device`）**：入力 Latent が CPU 上にある環境で、2 ウィンドウ目以降に生成されるオーバーラップ用 `denoise_mask` が CPU に残って `cuda:0` / `cpu` 不一致エラーになる不具合を修正しました。通常 `Tensor`・未パック `NestedTensor` の双方を `model_patcher.load_device` へ転送してからサンプラーへ渡します。
 
 ---
 

@@ -5187,6 +5187,67 @@ def _expand_mask_to_shape(mask, target_shape, device):
     return m
 
 
+def _ccw_window_callback(orig_cb, win_shapes, was_packed: bool = True):
+    """Replace CFGGuider.sample()'s full-sequence packed preview callback closure with one
+    that unpacks using the current CCW window shapes. Returns orig_cb unchanged if the
+    closure does not match ComfyUI's packed callback wrapper."""
+    if not was_packed or orig_cb is None or win_shapes is None or len(win_shapes) < 2:
+        return orig_cb
+    cells = getattr(orig_cb, "__closure__", None)
+    if not cells or len(cells) != 2:
+        return orig_cb
+    if getattr(getattr(orig_cb, "__code__", None), "co_name", "") != "callback":
+        return orig_cb
+    inner_cb = None
+    full_shapes = None
+    for cell in cells:
+        try:
+            v = cell.cell_contents
+        except ValueError:
+            return orig_cb
+        if callable(v):
+            inner_cb = v
+        elif isinstance(v, (list, tuple)):
+            full_shapes = v
+    if inner_cb is None or full_shapes is None or len(full_shapes) != len(win_shapes):
+        return orig_cb
+    unpack = getattr(comfy.utils, "unpack_latents", None) or getattr(
+        comfy.nested_tensor, "unpack_latents", None
+    )
+    if not callable(unpack):
+        return orig_cb
+    shapes = [tuple(t) for t in win_shapes]
+
+    def window_callback(step, x0, x, total_steps):
+        try:
+            if isinstance(x0, torch.Tensor) and x0.ndim < 5:
+                x0 = comfy.nested_tensor.NestedTensor(unpack(x0, shapes))
+            if isinstance(x, torch.Tensor) and x.ndim < 5:
+                x = comfy.nested_tensor.NestedTensor(unpack(x, shapes))
+        except Exception as e:
+            logging.debug("[H3-Context-Chain (Standalone)] per-window callback unpack skipped: %s", e)
+        return inner_cb(step, x0, x, total_steps)
+
+    return window_callback
+
+
+def _move_mask_to_device(mask, target_device):
+    """Move a per-window denoise_mask (Tensor or NestedTensor) onto target_device."""
+    if mask is None or target_device is None:
+        return mask
+    if isinstance(mask, comfy.nested_tensor.NestedTensor):
+        parts = mask.unbind()
+        moved = tuple(
+            p.to(target_device) if (isinstance(p, torch.Tensor) and p.device != target_device) else p
+            for p in parts
+        )
+        return comfy.nested_tensor.NestedTensor(moved)
+    if hasattr(mask, "to"):
+        if getattr(mask, "device", None) != target_device:
+            return mask.to(target_device)
+    return mask
+
+
 def _create_standalone_ccw_outer_sample_wrapper(
     context_length: int,
     context_overlap: int,
@@ -5393,13 +5454,24 @@ def _create_standalone_ccw_outer_sample_wrapper(
 
                 if guider is not None and hasattr(guider, "model_patcher"):
                     _reset_step_cache_options(guider.model_patcher)
+                if exec_mask is not None:
+                    mask_dev = None
+                    if guider is not None and getattr(guider, "model_patcher", None) is not None:
+                        mask_dev = getattr(guider.model_patcher, "load_device", None)
+                    if mask_dev is None:
+                        mask_dev = comfy.model_management.get_torch_device()
+                    try:
+                        exec_mask = _move_mask_to_device(exec_mask, mask_dev)
+                    except Exception as mask_err:
+                        logging.debug("[H3-Context-Chain (Standalone)] window mask move to %s failed: %s", mask_dev, mask_err)
+                win_cb = _ccw_window_callback(callback, win_shapes, was_packed=was_packed)
                 res = executor(
                     exec_noise,
                     exec_samples,
                     sampler,
                     sigmas,
                     denoise_mask=exec_mask,
-                    callback=callback,
+                    callback=win_cb,
                     disable_pbar=disable_pbar,
                     seed=win_seed,
                     **win_kwargs,
