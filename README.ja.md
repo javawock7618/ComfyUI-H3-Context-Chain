@@ -2,7 +2,7 @@
 
 **Language:** [English](README.md) | **日本語 (Japanese)**
 
-MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノードパックです。**逐次連結型コンテキストウィンドウ（`chained-ccw`）**、**Pass 2（Latent Upscale）独立分割（`Up Fuse`）**、**Audio-Driven（音声駆動）生成**、**実行跨ぎ CPU LRU キャッシュによる高速化**、および **Nodes 1.0 / Nodes 2.0（Frontend 1.61+）完全対応 UI** を備えています。
+MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノードパックです。**逐次連結型コンテキストウィンドウ（`chained-ccw`）**、**Pass 2（Latent Upscale）独立分割（`Up Fuse`）**、**Audio-Driven（音声駆動）生成**、**内蔵インライン `TAEH3` ＋ `Audio VAE` ライブ／レジュームプレビュー（`Fast` / `12fps` 切替対応）**、**2 カラム `Side / Stack` UI**、**電源断耐性のある 2 層コンディショニングキャッシュ**、および **Nodes 1.0 / Nodes 2.0（Frontend 1.61+）完全対応 UI** を備えています。
 
 以下の 2 ノードを同梱しています：
 1. **`ComfyUI-H3-Context-Chain`**（`ComfyUIH3ContextChain`）：Ref2VA コンディショニング、インタラクティブ・タイムライン、内蔵サンプラー、Pass 2 Latent Upscale（1パス目クリーン音声保護付き）、VAE デコード、VideoDeflicker までを 1 ノードで完結するオールインワン版。
@@ -21,7 +21,8 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
   * **不要テンソルの早期解放＆単体デコード**：Pass 1 終了直後に映像 Latent を解放して Pass 2 のピーク VRAM を抑制し、`VAEDecode` / `VAEDecodeAudio` には必要な単体テンソルのみを渡します。
   * **Driven 音声デコード省略高速パス**：`audio_mode = driven` かつ `audio_driven_strength = 1.0` のとき、`VAEDecodeAudio` をバイパスして元音声を無劣化・高速出力します。
   * **適応型 VRAM キャッシュ解放＆リサイズ前動画スライス**：不要な CUDA アロケータ解放待ちを削減し、`ref_video` は Lanczos リサイズ前に `17k + 5` 格子へ切り詰めます。
-* **モダン UI（Nodes 1.0 / Nodes 2.0 完全対応）**：5 列コンパクトパラメータ、重なり可視化タイムライン、個別リサイズ可能なウィンドウ別プロンプト欄、余白ゼロ＆ワイヤー保護対応の I/O 折りたたみ（`▾ I/O` / `▸ I/O`）、`Ctrl+C` / `Ctrl+V` 複製保護を備えています。
+* **内蔵インライン・ライブ＆レジュームプレビュー（`PREVIEW`）**：ノード内で映像＋音声をループ再生できる専用プレイヤーを内蔵（`TAEH3` / `Latent2RGB` ＋ DiT 非追い出し GPU `Audio VAE`）。1 クリックの **`Fast` / `12fps`** 切替、サンプリング中ゼロ負荷の **`Hide` / `Show`**、シークバー、コマ送り（`◀|` / `▶` / `|▶`）、ミュート・音量永続保存、全画面表示、およびレジューム時のウィンドウ別再生（`W1`..`Wn` / `All`）に対応しています。
+* **モダン 2 カラム UI（Nodes 1.0 / Nodes 2.0 完全対応）**：左にパラメータ・プレビュー・サンプラー、右にタイムライン・プロンプトを並べる **`⇆ Side` / `⇅ Stack`** 切替レイアウト（ドラッグ幅調整対応）、5 列コンパクトパラメータ、余白ゼロ＆ワイヤー保護対応の I/O 折りたたみ（`▾ I/O` / `▸ I/O`）、`Ctrl+C` / `Ctrl+V` 複製保護を備えています。
 
 ---
 
@@ -96,7 +97,7 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
   * ライセンス整合性（本パックは **GPL-3.0**）を保つため、CodecOPSD のソースコードは **1 行も同梱していません**。実行時・UI 起動時に `GET /h3_context_chain/codecopsd_status` で公式 [`Kiteretsu77/CodecOPSD`](https://github.com/Kiteretsu77/CodecOPSD) の導入有無を動的チェックし、未導入環境では UI 項目を自動でグレーアウトします。
   * 導入済みかつ ON のときは、Pass 1 のみ公式 CodecOPSD のコンディショナーと専用 LoRA パッチを動的呼び出しし、Pass 2 は未パッチの元モデル（`minimax_refs` 除外）で安全に実行します。
 
-### 6. v0.3.1 〜 v0.3.6 更新内容
+### 6. v0.3.1 〜 v0.4.0 更新内容
 * **v0.3.1 — `chained-ccw` モード時の CodecOPSD 自動オフ**：間引き済み参照トークンと固定オーバーラップアンカーの競合による参照再現性・プロンプト追従性の低下を防ぐため、`Fuse = chained-ccw` 選択時は CodecOPSD を UI・バックエンドの両方で自動無効化します。
 * **v0.3.2 — Pass 2 VRAM ガード（25 GB 以下 GPU）＆参照動画チャンク処理**：16 GB（`73f` / `90f`）・24 GB（`90f` / `107f`）GPU で高解像度（`>= 1.2 MP`）の Pass 2 を行う際に `context_length` を自動上限キャップし、`Up Fuse = same(none)` の場合は自動で `chained-ccw` 分割へ切り替えます。あわせて `ref_video` の 64 フレームチャンク・リサイズと音声デコード解放後の `gc.collect()` を導入しています。
 * **v0.3.3 — Pass 2 VRAM ガード時の Overlap 自動連動縮小**：28 秒 FHD・`175/73` 設定などで Pass 2 の `context_length` だけが `90f` に縮まり、`context_overlap = 73f` が取り残されて 36 ウィンドウに細分化されていた不具合を修正しました。`_calc_pass2_guard_overlap()` を追加し、H3 格子（`17k + 5`）上で `Overlap` を実効ウィンドウ長の約 1/3 以下（`73f -> 22f` / `90f -> 22f` / `107f -> 39f` / `124f -> 39f`）へ自動縮小します（28 秒 FHD が 24 GB GPU で **36 → 10 ウィンドウ**、16 GB GPU で **13 ウィンドウ** に収まります）。
@@ -111,6 +112,13 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
 * **v0.3.6 — ウィンドウ単位レジューム機能（トグル方式＋完走時自動削除）**：
   * **ウィンドウ完了ごとの自動チェックポイント保存（`temp/h3cc_resume/`）**：Pass 1 CCW の各ウィンドウ完了時、および Pass 1 が `chained-ccw` のときの Pass 2 CCW 各ウィンドウ完了時に CPU Latent をアトミック保存します（`Fuse != chained-ccw` のときは自動グレーアウト・無効化）。
   * **トグル式レジューム＆任意ウィンドウ巻き戻し（`Resume` / `Resume From` / `Clear`）**：通常時は `Resume = OFF`（誤爆防止）。長尺生成を途中で中断した後、残りウィンドウのプロンプトやシードを修正して `Resume` を ON にすると、確定済みウィンドウをスキップして続きから Pass 2・デコードまで完走できます（`Rewind -> P1 Wk` や `Pass 2 (Start)` への巻き戻しにも対応）。正常完走するとチェックポイントを自動削除し、`Resume` も自動で OFF へ戻ります。
+* **v0.4.0 — 内蔵ライブ＆レジュームプレビュー（`Fast` / `12fps` 切替）・2 カラム `Side / Stack` UI・永続 2 層キャッシュ＆DiT 常駐高速化**：
+  * **本サンプリング＋レジューム兼用インライン `PREVIEW` パネル**：`SAMPLER & UPSCALE` 直上に折りたたみ・縦リサイズ対応の専用動画＋音声プレイヤーを追加しました（`--preview-method` が `None` でも動作し、ComfyUI 標準の下部プレビュー抑止および上流 Preview Override ラッパーの重複解除に対応）。`models/vae_approx/` の `taeh3.safetensors` / `taeh3_decoder.safetensors` を自動検出し（`patch_size=2` パッチ済み時系列 `TAEHV` と 2D Flat TinyVAE の両対応、未導入時はゼロ VRAM の `Latent2RGB` へフォールバック）、音声も DiT を VRAM から追い出さない非追い出し GPU `Audio VAE` 経路（`malloc_graph` 内・約 10 ms）および Pass 2 での 0 ms キャッシュ音声スライスで同期再生します。
+  * **ライブプレビュー `Fast` / `12fps` 切替スイッチ ＆ ゼロ負荷 `Hide` / `Show`**：デフォルトは最軽量の **`Fast`**（12 Latent 間引き → 24f・512px 以下、約 40〜60 ms / ステップ・ピーク VRAM 150 MB 未満）。ヘッダー右上のスイッチ 1 クリックで滑らかな **`12fps`**（最大 120f / 72 Latent の小分けチャンク処理）へ切り替えられます。`Fast`/`12fps` と `Hide`/`Show` はサンプリング中でも次のステップから即座に反映され、ミュート・音量・FPS モードは `localStorage` と `node.properties` へ保存されるため ComfyUI の実行キャッシュを壊しません。
+  * **充実のプレイヤー操作＆ウィンドウ別レジューム再生**：クリック再生／一時停止、ダブルクリック／`⛶` 全画面表示、シークバー、`◀|` / `▶` / `|▶` コマ送り（`Shift` で ±5f）、音量スライダー＋ミュート、さらに待機中のレジュームプレビューではウィンドウ別ボタン（`W1`..`Wn` / `All`）からフル 24 fps・最大 1024px で確認できます。
+  * **2 カラム `⇆ Side` / `⇅ Stack` レイアウト**：左にパラメータ・プレビュー・サンプラー、右にタイムライン・ウィンドウ別プロンプトを配置する 2 カラム表示を標準採用。中央スプリッターのドラッグ（`34%〜70%`・ダブルクリックでリセット）およびトップバーの 1 クリック切替に対応しています。
+  * **ウィンドウ単位 2 層キャッシュ ＆ 永続保存 `ComfyUI/user/h3cc_cache/`**：コンディショニングキャッシュをプロンプト非依存の共有 Ref2VA（`refs_`、ディスクには軽量な `ref_blocks` のみ保存）とウィンドウ別 CLIP（`win_`）へ分離し、1 ウィンドウのプロンプト変更時に参照素材や他ウィンドウの再エンコードをスキップします。ディスクキャッシュ（`cond_cache/`）とレジュームチェックポイント（`resume/`）を `temp/` から永続領域 **`ComfyUI/user/h3cc_cache/`** へ移行し、`fsync` ＋アトミック置換によりクラッシュ・再起動・起動時 temp 掃除でも消失しないよう強化しました。
+  * **DiT 常駐保持・選択的アンロード＆計測ログ**：Pass 1 開始前に非対象モデル（`Qwen3-VL` / `VAE`）を確実にアンロードする一方、Pass 1 → Pass 2 で同一ベースモデルを使う場合は DiT を VRAM に保持（`keep_model_loaded=True`）して再ロードロスを解消。`strip_refs_pass2=True` 時の Pass 2 VRAM ガード上限も見直し（24 GB GPU で 5 秒 124f FHD を 1 ウィンドウ完走可能）、中断例外のクリーン処理とフェーズ別実行時間ログ（`Cond | Pass1 | Pass2 | VAE | Deflicker | Total`）を追加しました。
 
 ---
 

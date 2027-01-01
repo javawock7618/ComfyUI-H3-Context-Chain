@@ -7,9 +7,17 @@ const TARGET_NODES = new Set([TARGET_NODE]);
 const PROP_KEY = "h3ContextChainState";
 const FPS = 24;
 const DEFAULT_W = 520;
+const DEFAULT_SIDE_W = 940;
+const DEFAULT_SIDE_H = 680;
+const DEFAULT_LEFT_PCT = 52;
+const MIN_LEFT_PCT = 34;
+const MAX_LEFT_PCT = 70;
 const MIN_W = 400;
-const DEFAULT_H = 600;
-const MIN_DOM_H = 340;
+const DEFAULT_H = 740;
+const MIN_DOM_H = 300;
+const MIN_PREV_H = 90;
+const MAX_PREV_H = 420;
+const DEFAULT_PREV_H = 180;
 const MIN_TL_H = 36;
 const MAX_TL_H = 220;
 const DEFAULT_TL_H = 74;
@@ -1154,7 +1162,45 @@ function hideRawWidget(node, name) {
     return w;
 }
 
+const PREVIEW_AUDIO_STORAGE_KEY = "h3cc_preview_audio_prefs_v1";
+
+function normalizePreviewFpsMode(v) {
+    return String(v || "").toLowerCase() === "12fps" ? "12fps" : "fast";
+}
+
+function loadPreviewAudioPrefs() {
+    const fallback = { muted: true, volume: 1.0, fpsMode: "fast" };
+    try {
+        if (typeof window === "undefined" || !window.localStorage) return fallback;
+        const raw = window.localStorage.getItem(PREVIEW_AUDIO_STORAGE_KEY);
+        if (!raw) return fallback;
+        const obj = JSON.parse(raw);
+        if (!obj || typeof obj !== "object") return fallback;
+        const muted = typeof obj.muted === "boolean" ? obj.muted : true;
+        const volRaw = Number(obj.volume);
+        const volume = Number.isFinite(volRaw) ? Math.round(clampNum(volRaw, 0, 1, 1.0) * 100) / 100 : 1.0;
+        const fpsMode = normalizePreviewFpsMode(obj.fpsMode);
+        return { muted, volume, fpsMode };
+    } catch (_) {
+        return fallback;
+    }
+}
+
+function savePreviewAudioPrefs(muted, volume, fpsMode = undefined) {
+    try {
+        if (typeof window === "undefined" || !window.localStorage) return;
+        const prev = loadPreviewAudioPrefs();
+        const vol = Math.round(clampNum(Number(volume), 0, 1, prev.volume) * 100) / 100;
+        const nextFps = fpsMode !== undefined ? normalizePreviewFpsMode(fpsMode) : prev.fpsMode;
+        window.localStorage.setItem(
+            PREVIEW_AUDIO_STORAGE_KEY,
+            JSON.stringify({ muted: Boolean(muted), volume: vol, fpsMode: nextFps })
+        );
+    } catch (_) {}
+}
+
 function parseState(raw, fallbackProp) {
+    const savedAudio = loadPreviewAudioPrefs();
     const base = {
         global: "",
         windows: [""],
@@ -1167,6 +1213,14 @@ function parseState(raw, fallbackProp) {
         samplerCompact: false,
         resumeEnabled: false,
         resumeFrom: "auto",
+        previewOpen: true,
+        previewH: DEFAULT_PREV_H,
+        previewMuted: savedAudio.muted,
+        previewVolume: savedAudio.volume,
+        previewFpsMode: savedAudio.fpsMode,
+        layout: "side",
+        layoutExplicit: false,
+        leftColPct: DEFAULT_LEFT_PCT,
         size: null,
     };
     for (const c of [raw, fallbackProp]) {
@@ -1208,8 +1262,51 @@ function parseState(raw, fallbackProp) {
                 if (typeof obj.resumeFrom === "string" && obj.resumeFrom.trim()) {
                     base.resumeFrom = obj.resumeFrom.trim();
                 }
+                if (typeof obj.previewOpen === "boolean") {
+                    base.previewOpen = obj.previewOpen;
+                }
+                if (typeof obj.previewH === "number") {
+                    base.previewH = Math.round(clampNum(obj.previewH, MIN_PREV_H, MAX_PREV_H, DEFAULT_PREV_H));
+                }
+                if (typeof obj.previewMuted === "boolean") {
+                    base.previewMuted = obj.previewMuted;
+                }
+                if (typeof obj.previewVolume === "number" && Number.isFinite(obj.previewVolume)) {
+                    base.previewVolume = Math.round(clampNum(obj.previewVolume, 0, 1, savedAudio.volume) * 100) / 100;
+                }
+                if (typeof obj.previewFpsMode === "string") {
+                    base.previewFpsMode = normalizePreviewFpsMode(obj.previewFpsMode);
+                }
+                if (obj.layout === "side" || obj.layout === "stack") {
+                    base.layout = obj.layout;
+                    base.layoutExplicit = true;
+                }
+                if (typeof obj.leftColPct === "number") {
+                    base.leftColPct = Math.round(clampNum(obj.leftColPct, MIN_LEFT_PCT, MAX_LEFT_PCT, DEFAULT_LEFT_PCT) * 10) / 10;
+                }
                 if (isSizePair(obj.size)) {
-                    base.size = [Number(obj.size[0]) || DEFAULT_W, Number(obj.size[1]) || DEFAULT_H];
+                    base.size = [Number(obj.size[0]) || DEFAULT_SIDE_W, Number(obj.size[1]) || DEFAULT_SIDE_H];
+                }
+                // Merge preview audio prefs from fallbackProp (node.properties) if omitted in prompts_state
+                if (c === raw && fallbackProp) {
+                    try {
+                        const fp = typeof fallbackProp === "string" ? JSON.parse(fallbackProp) : fallbackProp;
+                        if (fp && typeof fp === "object") {
+                            if (typeof obj.previewMuted !== "boolean" && typeof fp.previewMuted === "boolean") {
+                                base.previewMuted = fp.previewMuted;
+                            }
+                            if (
+                                (typeof obj.previewVolume !== "number" || !Number.isFinite(obj.previewVolume)) &&
+                                typeof fp.previewVolume === "number" &&
+                                Number.isFinite(fp.previewVolume)
+                            ) {
+                                base.previewVolume = Math.round(clampNum(fp.previewVolume, 0, 1, savedAudio.volume) * 100) / 100;
+                            }
+                            if (typeof obj.previewFpsMode !== "string" && typeof fp.previewFpsMode === "string") {
+                                base.previewFpsMode = normalizePreviewFpsMode(fp.previewFpsMode);
+                            }
+                        }
+                    } catch (_) {}
                 }
                 return base;
             }
@@ -1276,6 +1373,15 @@ function injectStylesOnce() {
         .lg-node-widgets:has(.h3cc-root) > *:not(:has(.h3cc-root)) {
             display: none !important;
         }
+        /* Suppress ComfyUI Nodes 2.0 native bottom preview image container */
+        .lg-node-widgets:has(.h3cc-root) ~ *:not(.lg-node-resize-handle):not([class*="resize"]),
+        [data-node-id]:has(.h3cc-root) .node-preview,
+        [data-node-id]:has(.h3cc-root) .image-preview,
+        [data-node-id]:has(.h3cc-root) .lg-node-preview,
+        [data-node-id]:has(.h3cc-root) [class*="image-preview"],
+        [data-node-id]:has(.h3cc-root) [class*="node-preview"] {
+            display: none !important;
+        }
         /* Collapsed I/O slots in Nodes 2.0: 0px residual space WITHOUT display:none (preserves wire links on tab switch) */
         .h3cc-io-collapsed-slot {
             max-height: 0px !important;
@@ -1337,6 +1443,116 @@ function injectStylesOnce() {
             gap: 6px;
             min-width: 0;
             overflow: hidden;
+        }
+        .h3cc-topbar-right {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            flex-shrink: 0;
+        }
+        .h3cc-layout-btn {
+            display: inline-flex;
+            align-items: center;
+            gap: 3px;
+            padding: 2px 7px;
+            border-radius: 4px;
+            border: 1px solid #3c4a64;
+            background: #243247;
+            color: #d6e4f7;
+            font-size: 10px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .h3cc-layout-btn:hover { background: #2e405b; color: #fff; }
+        .h3cc-layout-btn.is-side {
+            background: #1a2636;
+            border-color: #38bdf8;
+            color: #7dd3fc;
+        }
+        /* Main body: Side (2-column) or Stack (1-column) */
+        .h3cc-main {
+            display: flex;
+            flex: 1 1 auto;
+            min-width: 0;
+            min-height: 0;
+            overflow: hidden;
+        }
+        .h3cc-main.is-side {
+            flex-direction: row;
+            align-items: stretch;
+            gap: 0;
+        }
+        .h3cc-main.is-stack {
+            flex-direction: column;
+            gap: 5px;
+        }
+        .h3cc-col-left {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            min-width: 0;
+            min-height: 0;
+        }
+        .h3cc-main.is-side .h3cc-col-left {
+            flex: 0 0 52%;
+            overflow-y: auto;
+            overflow-x: hidden;
+            padding-right: 2px;
+        }
+        .h3cc-main.is-stack .h3cc-col-left {
+            flex: 0 0 auto;
+            width: 100% !important;
+            flex-basis: auto !important;
+            overflow: visible;
+            padding-right: 0;
+        }
+        .h3cc-col-splitter {
+            display: none;
+            width: 9px;
+            flex: 0 0 9px;
+            cursor: ew-resize;
+            align-items: center;
+            justify-content: center;
+            border-radius: 4px;
+            background: transparent;
+            transition: background 0.12s;
+            user-select: none;
+        }
+        .h3cc-main.is-side .h3cc-col-splitter {
+            display: flex;
+        }
+        .h3cc-col-splitter:hover,
+        .h3cc-col-splitter.active {
+            background: rgba(56, 189, 248, 0.14);
+        }
+        .h3cc-col-grip {
+            width: 3px;
+            height: 36px;
+            border-radius: 999px;
+            background: #465773;
+            pointer-events: none;
+            transition: background 0.12s, height 0.12s;
+        }
+        .h3cc-col-splitter:hover .h3cc-col-grip,
+        .h3cc-col-splitter.active .h3cc-col-grip {
+            background: #7dd3fc;
+            height: 52px;
+        }
+        .h3cc-col-right {
+            display: flex;
+            flex-direction: column;
+            gap: 5px;
+            min-width: 0;
+            min-height: 0;
+            overflow: hidden;
+        }
+        .h3cc-main.is-side .h3cc-col-right {
+            flex: 1 1 0%;
+        }
+        .h3cc-main.is-stack .h3cc-col-right {
+            flex: 1 1 auto;
         }
         .h3cc-io-btn {
             display: inline-flex;
@@ -1558,19 +1774,24 @@ function injectStylesOnce() {
             font-size: 10.5px;
             color: #94a3b8;
             white-space: nowrap;
-            flex-shrink: 0;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            min-width: 0;
+            flex: 1 1 auto;
         }
         .h3cc-b-num-box {
             display: flex;
             align-items: stretch;
             width: 112px;
+            max-width: 58%;
+            min-width: 68px;
             height: 23px;
             background: #0d1118;
             border: 1px solid #253042;
             border-radius: 5px;
             overflow: hidden;
             box-sizing: border-box;
-            flex-shrink: 0;
+            flex-shrink: 1;
         }
         .h3cc-b-num-box:focus-within { border-color: #38bdf8; }
         .h3cc-b-num {
@@ -1621,6 +1842,8 @@ function injectStylesOnce() {
         .h3cc-b-sel {
             box-sizing: border-box;
             width: 122px;
+            max-width: 60%;
+            min-width: 72px;
             height: 23px;
             background: #0d1118;
             color: #f1f5f9;
@@ -1730,6 +1953,330 @@ function injectStylesOnce() {
             background: rgba(244, 63, 94, 0.30);
             color: #ffffff;
             border-color: #fb7185;
+        }
+        .h3cc-b-resume-actions {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            flex-shrink: 0;
+        }
+        .h3cc-b-resume-preview {
+            background: rgba(56, 189, 248, 0.16);
+            color: #7dd3fc;
+            border: 1px solid rgba(56, 189, 248, 0.45);
+            border-radius: 4px;
+            padding: 1px 7px;
+            font-size: 9.5px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .h3cc-b-resume-preview:hover {
+            background: rgba(56, 189, 248, 0.30);
+            color: #ffffff;
+            border-color: #38bdf8;
+        }
+        .h3cc-b-resume-preview:disabled {
+            opacity: 0.55;
+            cursor: wait;
+        }
+
+        /* Unified Inline Preview Card (Live Sampling + Resume Video/Audio) */
+        .h3cc-prev-card {
+            background: #141922;
+            border: 1px solid #263145;
+            border-radius: 7px;
+            padding: 5px 8px 4px 8px;
+            display: flex;
+            flex-direction: column;
+            gap: 4px;
+            flex-shrink: 0;
+        }
+        .h3cc-prev-card.is-collapsed .h3cc-prev-winbar,
+        .h3cc-prev-card.is-collapsed .h3cc-prev-stage,
+        .h3cc-prev-card.is-collapsed .h3cc-prev-controls,
+        .h3cc-prev-card.is-collapsed .h3cc-prev-resize-handle {
+            display: none !important;
+        }
+        .h3cc-prev-winbar {
+            display: none;
+            align-items: center;
+            flex-wrap: wrap;
+            gap: 4px;
+            padding: 2px 0;
+        }
+        .h3cc-prev-winbar.visible { display: flex; }
+        .h3cc-prev-wbtn {
+            background: #1c2433;
+            color: #9fb2cc;
+            border: 1px solid #334155;
+            border-radius: 4px;
+            padding: 1px 7px;
+            font-size: 9.5px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .h3cc-prev-wbtn:hover { background: #263349; color: #ffffff; border-color: #475569; }
+        .h3cc-prev-wbtn.active {
+            background: rgba(56, 189, 248, 0.22);
+            color: #e0f2fe;
+            border-color: #38bdf8;
+        }
+        .h3cc-prev-wbtn:disabled { opacity: 0.55; cursor: wait; }
+        .h3cc-prev-head {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+        }
+        .h3cc-prev-head-left {
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            min-width: 0;
+            overflow: hidden;
+        }
+        .h3cc-prev-title {
+            font-size: 10.5px;
+            font-weight: 700;
+            letter-spacing: 0.06em;
+            color: #7dd3fc;
+            text-transform: uppercase;
+            white-space: nowrap;
+        }
+        .h3cc-prev-badge {
+            padding: 1px 6px;
+            border-radius: 999px;
+            font-size: 9.5px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            background: rgba(148, 163, 184, 0.12);
+            color: #94a3b8;
+            border: 1px solid rgba(148, 163, 184, 0.28);
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+            max-width: 240px;
+        }
+        .h3cc-prev-badge.live {
+            background: rgba(167, 139, 250, 0.16);
+            color: #c4b5fd;
+            border-color: rgba(167, 139, 250, 0.42);
+        }
+        .h3cc-prev-badge.resume {
+            background: rgba(52, 211, 153, 0.14);
+            color: #6ee7b7;
+            border-color: rgba(52, 211, 153, 0.38);
+        }
+        .h3cc-prev-badge.resume-noaudio {
+            background: rgba(56, 189, 248, 0.14);
+            color: #7dd3fc;
+            border-color: rgba(56, 189, 248, 0.38);
+        }
+        .h3cc-prev-head-right {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            flex-shrink: 0;
+        }
+        .h3cc-prev-load-btn {
+            display: none;
+            background: rgba(56, 189, 248, 0.16);
+            color: #7dd3fc;
+            border: 1px solid rgba(56, 189, 248, 0.45);
+            border-radius: 5px;
+            padding: 2px 7px;
+            font-size: 9.5px;
+            font-weight: 600;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .h3cc-prev-load-btn.visible { display: inline-flex; align-items: center; }
+        .h3cc-prev-load-btn:hover { background: rgba(56, 189, 248, 0.30); color: #ffffff; border-color: #38bdf8; }
+        .h3cc-prev-load-btn:disabled { opacity: 0.55; cursor: wait; }
+        .h3cc-prev-fps-btn {
+            background: #1c2433;
+            color: #94a3b8;
+            border: 1px solid #334155;
+            border-radius: 5px;
+            padding: 2px 7px;
+            font-size: 9.5px;
+            font-weight: 600;
+            font-variant-numeric: tabular-nums;
+            cursor: pointer;
+            white-space: nowrap;
+            flex-shrink: 0;
+        }
+        .h3cc-prev-fps-btn:hover { background: #263349; color: #ffffff; border-color: #475569; }
+        .h3cc-prev-fps-btn.is-12fps {
+            background: #1a2636;
+            border-color: #38bdf8;
+            color: #7dd3fc;
+            font-weight: 700;
+        }
+        .h3cc-prev-stage {
+            position: relative;
+            width: 100%;
+            height: ${DEFAULT_PREV_H}px;
+            background: #0a0d12;
+            border: 1px solid #253042;
+            border-radius: 5px;
+            overflow: hidden;
+            contain: strict;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+        }
+        .h3cc-prev-img {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            display: none;
+            pointer-events: none;
+            background: #000;
+        }
+        .h3cc-prev-img.visible { display: block; }
+        .h3cc-prev-video {
+            position: absolute;
+            inset: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: contain;
+            display: none;
+            background: #000;
+            outline: none;
+            cursor: pointer;
+        }
+        .h3cc-prev-video.visible { display: block; }
+        .h3cc-prev-empty {
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            justify-content: center;
+            gap: 6px;
+            padding: 8px;
+            text-align: center;
+            color: #64748b;
+            font-size: 10.5px;
+            z-index: 1;
+        }
+        .h3cc-prev-empty.hidden { display: none; }
+        .h3cc-prev-empty-cta {
+            display: none;
+            background: #4cc9f0;
+            color: #0b0e14;
+            border: none;
+            border-radius: 5px;
+            padding: 4px 11px;
+            font-size: 10.5px;
+            font-weight: 700;
+            cursor: pointer;
+        }
+        .h3cc-prev-empty-cta.visible { display: inline-flex; align-items: center; gap: 4px; }
+        .h3cc-prev-empty-cta:hover { filter: brightness(1.1); }
+        .h3cc-prev-empty-cta:disabled { opacity: 0.6; cursor: wait; }
+        .h3cc-prev-controls {
+            display: none;
+            flex-direction: column;
+            gap: 3px;
+            padding-top: 2px;
+        }
+        .h3cc-prev-controls.visible { display: flex; }
+        .h3cc-prev-seek-row {
+            display: flex;
+            align-items: center;
+            width: 100%;
+            height: 12px;
+        }
+        .h3cc-prev-seek {
+            width: 100%;
+            height: 12px;
+            margin: 0;
+            cursor: pointer;
+            accent-color: #38bdf8;
+        }
+        .h3cc-prev-btn-row {
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 6px;
+            min-width: 0;
+        }
+        .h3cc-prev-steps {
+            display: flex;
+            align-items: center;
+            gap: 4px;
+            min-width: 0;
+            flex-shrink: 0;
+        }
+        .h3cc-prev-right {
+            display: flex;
+            align-items: center;
+            gap: 5px;
+            min-width: 0;
+            overflow: hidden;
+        }
+        .h3cc-prev-sbtn {
+            background: #243247;
+            color: #d6e4f7;
+            border: 1px solid #3c4a64;
+            border-radius: 4px;
+            padding: 1px 7px;
+            font-size: 10px;
+            font-weight: 600;
+            cursor: pointer;
+            line-height: 16px;
+        }
+        .h3cc-prev-sbtn:hover { background: #2e405b; color: #fff; }
+        .h3cc-prev-sbtn.play {
+            background: #4cc9f0;
+            color: #0b0e14;
+            border-color: #4cc9f0;
+            font-weight: 700;
+        }
+        .h3cc-prev-vol {
+            width: 54px;
+            height: 14px;
+            margin: 0 2px;
+            cursor: pointer;
+            accent-color: #38bdf8;
+            flex-shrink: 0;
+        }
+        .h3cc-prev-time {
+            font-size: 10px;
+            color: #94a3b8;
+            font-variant-numeric: tabular-nums;
+            margin-left: 3px;
+        }
+        .h3cc-prev-hint {
+            font-size: 9.5px;
+            color: #798aa4;
+            white-space: nowrap;
+            overflow: hidden;
+            text-overflow: ellipsis;
+        }
+        .h3cc-prev-resize-handle {
+            height: 7px;
+            margin-top: -1px;
+            flex-shrink: 0;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            cursor: ns-resize;
+            border-radius: 4px;
+            background: transparent;
+            transition: background 0.12s;
+        }
+        .h3cc-prev-resize-handle:hover, .h3cc-prev-resize-handle.active { background: rgba(56, 189, 248, 0.14); }
+        .h3cc-prev-resize-handle:hover .h3cc-resize-grip,
+        .h3cc-prev-resize-handle.active .h3cc-resize-grip {
+            background: #7dd3fc;
+            width: 48px;
         }
         .h3cc-toggle-btn {
             box-sizing: border-box;
@@ -1993,7 +2540,7 @@ function injectStylesOnce() {
             display: flex;
             flex-direction: column;
             flex: 1 1 auto;
-            min-height: 110px;
+            min-height: 84px;
             border: 1px solid #293346;
             border-radius: 6px;
             background: #131720;
@@ -2175,6 +2722,13 @@ function setupContextConditioningUI(node) {
     if (node._h3ccInitialized) return;
     node._h3ccInitialized = true;
     injectStylesOnce();
+    try {
+        Object.defineProperty(node, "imgs", {
+            get() { return undefined; },
+            set() {},
+            configurable: true,
+        });
+    } catch (_) {}
 
     const hideAllNativeWidgets = () => {
         for (const name of COMPACT_WIDGET_NAMES) hideRawWidget(node, name);
@@ -2203,7 +2757,7 @@ function setupContextConditioningUI(node) {
 
     const saveState = () => {
         sanitizeNullMetadataProps(node.properties);
-        const serialized = JSON.stringify({
+        const baseObj = {
             global: state.global,
             windows: state.windows,
             globalPromptH: Math.round(state.globalPromptH),
@@ -2215,10 +2769,21 @@ function setupContextConditioningUI(node) {
             samplerCompact: Boolean(state.samplerCompact),
             resumeEnabled: Boolean(state.resumeEnabled),
             resumeFrom: String(state.resumeFrom || "auto"),
+            previewOpen: Boolean(state.previewOpen),
+            previewH: Math.round(state.previewH || DEFAULT_PREV_H),
+            layout: state.layout === "stack" ? "stack" : "side",
+            leftColPct: Math.round(clampNum(state.leftColPct, MIN_LEFT_PCT, MAX_LEFT_PCT, DEFAULT_LEFT_PCT) * 10) / 10,
             size: state.size,
+        };
+        // Omit previewMuted/previewVolume/previewFpsMode from prompts_state widget so preview tweaks never break ComfyUI node cache;
+        // persist them to node.properties[PROP_KEY] + localStorage instead.
+        if (wState) wState.value = JSON.stringify(baseObj);
+        node.properties[PROP_KEY] = JSON.stringify({
+            ...baseObj,
+            previewMuted: Boolean(state.previewMuted),
+            previewVolume: Math.round(clampNum(state.previewVolume, 0, 1, 1.0) * 100) / 100,
+            previewFpsMode: normalizePreviewFpsMode(state.previewFpsMode),
         });
-        if (wState) wState.value = serialized;
-        node.properties[PROP_KEY] = serialized;
     };
     node._h3ccSaveState = saveState;
 
@@ -2250,10 +2815,19 @@ function setupContextConditioningUI(node) {
 
     topLeft.append(ioBtn, statsEl);
 
+    const topRight = document.createElement("div");
+    topRight.className = "h3cc-topbar-right";
+
+    const layoutBtn = document.createElement("button");
+    layoutBtn.type = "button";
+    layoutBtn.className = "h3cc-layout-btn";
+    layoutBtn.title = "Switch layout: Side (2-column) / Stack (1-column)";
+
     const badgeEl = document.createElement("span");
     badgeEl.className = "h3cc-badge";
 
-    topBar.append(topLeft, badgeEl);
+    topRight.append(layoutBtn, badgeEl);
+    topBar.append(topLeft, topRight);
 
     // --- Status & Progress Bar ---
     const statusBar = document.createElement("div");
@@ -2512,6 +3086,16 @@ function setupContextConditioningUI(node) {
     let rollAioSeedIfRandom = null;
     let refreshResumeStatus = null;
     let applyResumeMeta = null;
+    let loadResumePreviewInline = null;
+    let showLivePreviewBlob = null;
+    let showLivePreviewVideo = null;
+    let resetLivePreviewSeq = null;
+    let clearResumePreviewMedia = null;
+    let syncPreviewCardUI = null;
+    let syncPreviewAudioPrefsToVideo = null;
+    let pushPreviewState = null;
+    let cleanupPreviewListeners = null;
+    let previewCardEl = null;
     let bridgeCardEl = null;
 
     if (isAIO) {
@@ -2655,6 +3239,543 @@ function setupContextConditioningUI(node) {
             return chk;
         };
 
+        // Build Unified Inline Preview Card (Live Sampling Preview + Idle Resume Video/Audio)
+        previewCardEl = document.createElement("div");
+        previewCardEl.className = "h3cc-prev-card";
+
+        const pHead = document.createElement("div");
+        pHead.className = "h3cc-prev-head";
+        const pHeadLeft = document.createElement("div");
+        pHeadLeft.className = "h3cc-prev-head-left";
+        const pTitle = document.createElement("span");
+        pTitle.className = "h3cc-prev-title";
+        pTitle.textContent = "PREVIEW";
+        const pBadge = document.createElement("span");
+        pBadge.className = "h3cc-prev-badge";
+        pBadge.textContent = "Idle";
+        pHeadLeft.append(pTitle, pBadge);
+
+        const pHeadRight = document.createElement("div");
+        pHeadRight.className = "h3cc-prev-head-right";
+        const pLoadBtn = document.createElement("button");
+        pLoadBtn.type = "button";
+        pLoadBtn.className = "h3cc-prev-load-btn";
+        pLoadBtn.textContent = "▶ Resume";
+        pLoadBtn.title = "Decode & play saved resume checkpoint in this preview (TAEH3 / Latent2RGB + Audio VAE)";
+        pLoadBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+        pLoadBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            loadResumePreviewInline?.();
+        });
+
+        pushPreviewState = (enabled) => {
+            if (node?.id == null || !api || typeof api.fetchApi !== "function") return;
+            try {
+                api.fetchApi("/h3_context_chain/preview_state", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                        node_id: String(node.id),
+                        enabled: Boolean(enabled),
+                        fps_mode: normalizePreviewFpsMode(state.previewFpsMode),
+                    }),
+                }).catch(() => {});
+            } catch (_) {}
+        };
+
+        let waitingNextLiveStep = false;
+
+        const pFpsBtn = document.createElement("button");
+        pFpsBtn.type = "button";
+        pFpsBtn.className = "h3cc-prev-fps-btn";
+        pFpsBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+        pFpsBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+        pFpsBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const nextMode = normalizePreviewFpsMode(state.previewFpsMode) === "12fps" ? "fast" : "12fps";
+            state.previewFpsMode = nextMode;
+            savePreviewAudioPrefs(state.previewMuted, state.previewVolume, nextMode);
+            pushPreviewState?.(Boolean(state.previewOpen));
+            syncPreviewCardUI?.();
+            saveState();
+        });
+
+        const pToggleBtn = document.createElement("button");
+        pToggleBtn.type = "button";
+        pToggleBtn.className = "h3cc-bridge-compact-btn";
+        pToggleBtn.title = "Hide disables live preview completely (zero overhead). Show re-enables from the next sampling step.";
+        pToggleBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+        pToggleBtn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const nextOpen = !Boolean(state.previewOpen);
+            state.previewOpen = nextOpen;
+            if (!nextOpen) {
+                waitingNextLiveStep = false;
+                try {
+                    if (!pVideo.paused) pVideo.pause();
+                } catch (_) {}
+            } else if (isSelfExecuting) {
+                waitingNextLiveStep = true;
+            }
+            pushPreviewState?.(nextOpen);
+            syncPreviewCardUI?.();
+            saveState();
+        });
+        pHeadRight.append(pLoadBtn, pFpsBtn, pToggleBtn);
+        pHead.append(pHeadLeft, pHeadRight);
+
+        const pStage = document.createElement("div");
+        pStage.className = "h3cc-prev-stage";
+        pStage.style.height = `${Math.round(state.previewH || DEFAULT_PREV_H)}px`;
+
+        const pLiveImg = document.createElement("img");
+        pLiveImg.className = "h3cc-prev-img";
+        pLiveImg.alt = "Sampling Preview";
+
+        const pVideo = document.createElement("video");
+        pVideo.className = "h3cc-prev-video";
+        pVideo.controls = false;
+        pVideo.loop = true;
+        pVideo.autoplay = true;
+        pVideo.volume = clampNum(state.previewVolume, 0, 1, 1.0);
+        pVideo.muted = Boolean(state.previewMuted);
+        pVideo.playsInline = true;
+        pVideo.title = "Click: Play / Pause • Double-click: Fullscreen";
+        for (const evName of ["pointerdown", "mousedown", "wheel"]) {
+            pVideo.addEventListener(evName, (e) => e.stopPropagation());
+        }
+        const togglePreviewFullscreen = () => {
+            try {
+                if (document.fullscreenElement === pVideo) {
+                    document.exitFullscreen?.().catch?.(() => {});
+                } else if (pVideo.requestFullscreen) {
+                    pVideo.requestFullscreen().catch?.(() => {});
+                } else if (pVideo.webkitRequestFullscreen) {
+                    pVideo.webkitRequestFullscreen();
+                }
+            } catch (_) {}
+        };
+        const onPreviewFsChange = () => {
+            const isFs = (document.fullscreenElement === pVideo) || (document.webkitFullscreenElement === pVideo);
+            pVideo.controls = Boolean(isFs);
+        };
+        document.addEventListener("fullscreenchange", onPreviewFsChange);
+        document.addEventListener("webkitfullscreenchange", onPreviewFsChange);
+        cleanupPreviewListeners = () => {
+            if (videoClickTimer) {
+                clearTimeout(videoClickTimer);
+                videoClickTimer = null;
+            }
+            document.removeEventListener("fullscreenchange", onPreviewFsChange);
+            document.removeEventListener("webkitfullscreenchange", onPreviewFsChange);
+        };
+        let videoClickTimer = null;
+        pVideo.addEventListener("click", (e) => {
+            if (pVideo.controls) return;
+            e.stopPropagation();
+            if (!pVideo.src) return;
+            if (e.detail >= 2) {
+                if (videoClickTimer) {
+                    clearTimeout(videoClickTimer);
+                    videoClickTimer = null;
+                }
+                return;
+            }
+            if (videoClickTimer) clearTimeout(videoClickTimer);
+            videoClickTimer = setTimeout(() => {
+                videoClickTimer = null;
+                if (!pVideo.src || pVideo.controls) return;
+                if (pVideo.paused) pVideo.play().catch(() => {});
+                else pVideo.pause();
+            }, 180);
+        });
+        pVideo.addEventListener("dblclick", (e) => {
+            e.stopPropagation();
+            if (videoClickTimer) {
+                clearTimeout(videoClickTimer);
+                videoClickTimer = null;
+            }
+            if (!pVideo.src) return;
+            togglePreviewFullscreen();
+        });
+
+        const pEmpty = document.createElement("div");
+        pEmpty.className = "h3cc-prev-empty";
+        const pEmptyTxt = document.createElement("span");
+        pEmptyTxt.textContent = "Live sampling preview / Resume playback";
+        const pEmptyCta = document.createElement("button");
+        pEmptyCta.type = "button";
+        pEmptyCta.className = "h3cc-prev-empty-cta";
+        pEmptyCta.textContent = "▶ Preview Saved Checkpoint";
+        pEmptyCta.addEventListener("pointerdown", (e) => e.stopPropagation());
+        pEmptyCta.addEventListener("click", (e) => {
+            e.stopPropagation();
+            loadResumePreviewInline?.();
+        });
+        pEmpty.append(pEmptyTxt, pEmptyCta);
+        pStage.append(pLiveImg, pVideo, pEmpty);
+
+        const pControls = document.createElement("div");
+        pControls.className = "h3cc-prev-controls";
+
+        const pSeekRow = document.createElement("div");
+        pSeekRow.className = "h3cc-prev-seek-row";
+        const pSeekSlider = document.createElement("input");
+        pSeekSlider.type = "range";
+        pSeekSlider.className = "h3cc-prev-seek";
+        pSeekSlider.min = "0";
+        pSeekSlider.max = "1000";
+        pSeekSlider.step = "1";
+        pSeekSlider.value = "0";
+        pSeekSlider.title = "Scrub playback position";
+        pSeekRow.appendChild(pSeekSlider);
+
+        const pBtnRow = document.createElement("div");
+        pBtnRow.className = "h3cc-prev-btn-row";
+        const pStepsGrp = document.createElement("div");
+        pStepsGrp.className = "h3cc-prev-steps";
+        const pRightGrp = document.createElement("div");
+        pRightGrp.className = "h3cc-prev-right";
+
+        const pBtnPrev = document.createElement("button");
+        pBtnPrev.type = "button";
+        pBtnPrev.className = "h3cc-prev-sbtn";
+        pBtnPrev.textContent = "◀|";
+        pBtnPrev.title = "Step back 1 frame (Shift: -5f)";
+
+        const pBtnPlay = document.createElement("button");
+        pBtnPlay.type = "button";
+        pBtnPlay.className = "h3cc-prev-sbtn play";
+        pBtnPlay.textContent = "▶";
+        pBtnPlay.title = "Play / Pause";
+
+        const pBtnNext = document.createElement("button");
+        pBtnNext.type = "button";
+        pBtnNext.className = "h3cc-prev-sbtn";
+        pBtnNext.textContent = "|▶";
+        pBtnNext.title = "Step forward 1 frame (Shift: +5f)";
+
+        const pBtnMute = document.createElement("button");
+        pBtnMute.type = "button";
+        pBtnMute.className = "h3cc-prev-sbtn";
+        pBtnMute.textContent = (Boolean(state.previewMuted) || Number(state.previewVolume) <= 0) ? "🔇" : "🔊";
+        pBtnMute.title = "Toggle preview audio mute (saved across reloads & Resume previews)";
+
+        const pVolSlider = document.createElement("input");
+        pVolSlider.type = "range";
+        pVolSlider.className = "h3cc-prev-vol";
+        pVolSlider.min = "0";
+        pVolSlider.max = "100";
+        pVolSlider.step = "1";
+        pVolSlider.value = String(Math.round(clampNum(state.previewVolume, 0, 1, 1.0) * 100));
+        pVolSlider.title = "Preview audio volume (saved)";
+
+        const pTimeEl = document.createElement("span");
+        pTimeEl.className = "h3cc-prev-time";
+        pTimeEl.textContent = "0.00s (#0)";
+
+        const pHintEl = document.createElement("span");
+        pHintEl.className = "h3cc-prev-hint";
+
+        const pBtnFs = document.createElement("button");
+        pBtnFs.type = "button";
+        pBtnFs.className = "h3cc-prev-sbtn";
+        pBtnFs.textContent = "⛶";
+        pBtnFs.title = "Fullscreen preview";
+        pBtnFs.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (!pVideo.src) return;
+            togglePreviewFullscreen();
+        });
+
+        for (const el of [pSeekSlider, pBtnPrev, pBtnPlay, pBtnNext, pBtnMute, pVolSlider, pBtnFs]) {
+            el.addEventListener("pointerdown", (e) => e.stopPropagation());
+            el.addEventListener("mousedown", (e) => e.stopPropagation());
+        }
+        pSeekSlider.addEventListener("wheel", (e) => e.stopPropagation());
+        pVolSlider.addEventListener("wheel", (e) => e.stopPropagation());
+
+        let isSeekingPreview = false;
+        const getEffectivePreviewDuration = () => {
+            if (Number.isFinite(pVideo.duration) && pVideo.duration > 0) return pVideo.duration;
+            const dInfo = previewMode === "resume" ? resumePreviewInfo?.duration_sec : liveVideoInfo?.duration_sec;
+            const d = Number(dInfo || 0);
+            return Number.isFinite(d) && d > 0 ? d : 0;
+        };
+        const commitPreviewSeek = () => {
+            const dur = getEffectivePreviewDuration();
+            if (dur <= 0 || !pVideo.src) return;
+            const frac = clampNum(Number(pSeekSlider.value) / 1000, 0, 1, 0);
+            try {
+                pVideo.currentTime = frac * dur;
+            } catch (_) {}
+            updateVideoTimeReadout();
+        };
+        pSeekSlider.addEventListener("pointerdown", () => { isSeekingPreview = true; });
+        pSeekSlider.addEventListener("input", () => {
+            isSeekingPreview = true;
+            commitPreviewSeek();
+        });
+        pSeekSlider.addEventListener("change", () => {
+            commitPreviewSeek();
+            isSeekingPreview = false;
+        });
+        pSeekSlider.addEventListener("pointerup", () => { isSeekingPreview = false; });
+        pSeekSlider.addEventListener("pointercancel", () => { isSeekingPreview = false; });
+
+        let suppressAudioPrefUntil = 0;
+        const armSuppressAudioPrefSave = (ms = 300) => {
+            suppressAudioPrefUntil = Math.max(suppressAudioPrefUntil, performance.now() + ms);
+        };
+        const updateAudioControlsVisual = (effMuted, effVol) => {
+            const v = Math.round(clampNum(effVol, 0, 1, 1.0) * 100) / 100;
+            const m = Boolean(effMuted) || v <= 0;
+            pBtnMute.textContent = m ? "🔇" : "🔊";
+            if (document.activeElement !== pVolSlider) {
+                pVolSlider.value = String(Math.round(v * 100));
+            }
+            pVolSlider.style.opacity = m ? "0.5" : "1";
+        };
+
+        syncPreviewAudioPrefsToVideo = () => {
+            const vol = Math.round(clampNum(state.previewVolume, 0, 1, 1.0) * 100) / 100;
+            const muted = Boolean(state.previewMuted);
+            armSuppressAudioPrefSave(300);
+            try {
+                pVideo.volume = vol;
+                pVideo.muted = muted;
+            } catch (_) {}
+            updateAudioControlsVisual(muted, vol);
+        };
+
+        const persistPreviewAudioPrefs = (muted, volume) => {
+            const vol = Math.round(clampNum(volume, 0, 1, 1.0) * 100) / 100;
+            state.previewMuted = Boolean(muted);
+            state.previewVolume = vol;
+            savePreviewAudioPrefs(state.previewMuted, state.previewVolume);
+            saveState();
+            node.setDirtyCanvas?.(true, false);
+        };
+
+        pBtnMute.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const curMuted = Boolean(pVideo.muted) || Number(pVideo.volume) <= 0;
+            const nextMuted = !curMuted;
+            let nextVol = clampNum(state.previewVolume, 0, 1, 1.0);
+            if (!nextMuted && nextVol <= 0) {
+                nextVol = 1.0;
+            }
+            persistPreviewAudioPrefs(nextMuted, nextVol);
+            syncPreviewAudioPrefsToVideo();
+        });
+
+        const onVolSliderChange = () => {
+            const v = Math.round(clampNum(Number(pVolSlider.value) / 100, 0, 1, 1.0) * 100) / 100;
+            const nextMuted = v <= 0;
+            persistPreviewAudioPrefs(nextMuted, v);
+            syncPreviewAudioPrefsToVideo();
+        };
+        pVolSlider.addEventListener("input", onVolSliderChange);
+        pVolSlider.addEventListener("change", onVolSliderChange);
+
+        pVideo.addEventListener("volumechange", () => {
+            const v = Math.round(clampNum(Number(pVideo.volume), 0, 1, 1.0) * 100) / 100;
+            const m = Boolean(pVideo.muted);
+            updateAudioControlsVisual(m, v);
+            if (performance.now() < suppressAudioPrefUntil) return;
+            const nextVol = (m && v <= 0 && Number(state.previewVolume) > 0) ? state.previewVolume : v;
+            persistPreviewAudioPrefs(m, nextVol);
+        });
+
+        syncPreviewAudioPrefsToVideo();
+        pStepsGrp.append(pBtnPrev, pBtnPlay, pBtnNext, pBtnMute, pVolSlider, pTimeEl);
+        pRightGrp.append(pHintEl, pBtnFs);
+        pBtnRow.append(pStepsGrp, pRightGrp);
+        pControls.append(pSeekRow, pBtnRow);
+
+        const pResizeHandle = document.createElement("div");
+        pResizeHandle.className = "h3cc-prev-resize-handle";
+        pResizeHandle.title = "Drag up/down to resize preview height (double-click to reset)";
+        const pResizeGrip = document.createElement("div");
+        pResizeGrip.className = "h3cc-resize-grip";
+        pResizeHandle.appendChild(pResizeGrip);
+        attachVerticalResizeHandle(pResizeHandle, {
+            onDelta: (dy) => {
+                state.previewH = clampNum((state.previewH || DEFAULT_PREV_H) + dy, MIN_PREV_H, MAX_PREV_H, DEFAULT_PREV_H);
+                pStage.style.height = `${Math.round(state.previewH)}px`;
+            },
+            onEnd: () => saveState(),
+        });
+        pResizeHandle.addEventListener("dblclick", (e) => {
+            e.stopPropagation();
+            state.previewH = DEFAULT_PREV_H;
+            pStage.style.height = `${DEFAULT_PREV_H}px`;
+            saveState();
+        });
+
+        const pWinBar = document.createElement("div");
+        pWinBar.className = "h3cc-prev-winbar";
+        previewCardEl.append(pHead, pWinBar, pStage, pControls, pResizeHandle);
+
+        let previewMode = "empty"; // "empty" | "live_img" | "live_video" | "resume"
+        let livePrevObjUrl = null;
+        let livePrevHasImage = false;
+        let liveVideoInfo = null;
+        let lastH3ccLiveTs = 0;
+        let resumePreviewInfo = null;
+        let isDecodingResumePreview = false;
+        let previewFps = FPS;
+
+        const updateVideoTimeReadout = () => {
+            const curT = Number(pVideo.currentTime || 0);
+            const fNum = Math.max(0, Math.round(curT * previewFps));
+            pTimeEl.textContent = `${curT.toFixed(2)}s (#${fNum})`;
+            if (!isSeekingPreview) {
+                const dur = getEffectivePreviewDuration();
+                pSeekSlider.value = dur > 0 ? String(Math.round(clampNum(curT / dur, 0, 1, 0) * 1000)) : "0";
+            }
+        };
+        pVideo.addEventListener("timeupdate", updateVideoTimeReadout);
+        pVideo.addEventListener("seeked", updateVideoTimeReadout);
+        pVideo.addEventListener("loadedmetadata", updateVideoTimeReadout);
+        pVideo.addEventListener("durationchange", updateVideoTimeReadout);
+        pVideo.addEventListener("play", () => { pBtnPlay.textContent = "⏸"; });
+        pVideo.addEventListener("pause", () => { pBtnPlay.textContent = "▶"; });
+        pVideo.addEventListener("ended", () => { pBtnPlay.textContent = "▶"; });
+
+        pBtnPlay.addEventListener("click", (e) => {
+            e.stopPropagation();
+            if (!pVideo.src) return;
+            if (pVideo.paused) pVideo.play().catch(() => {});
+            else pVideo.pause();
+        });
+        const stepPreviewFrames = (delta) => {
+            if (!pVideo.src) return;
+            pVideo.pause();
+            const dur = getEffectivePreviewDuration();
+            pVideo.currentTime = Math.max(0, Math.min(dur, (pVideo.currentTime || 0) + delta / previewFps));
+            updateVideoTimeReadout();
+        };
+        pBtnPrev.addEventListener("click", (e) => { e.stopPropagation(); stepPreviewFrames(e.shiftKey ? -5 : -1); });
+        pBtnNext.addEventListener("click", (e) => { e.stopPropagation(); stepPreviewFrames(e.shiftKey ? 5 : 1); });
+
+        clearResumePreviewMedia = (keepLive = true) => {
+            resumePreviewInfo = null;
+            if (!keepLive) {
+                try {
+                    pVideo.pause();
+                    pVideo.removeAttribute("src");
+                    pVideo.load();
+                } catch (_) {}
+                try { pLiveImg.removeAttribute("src"); } catch (_) {}
+                if (livePrevObjUrl) {
+                    try { URL.revokeObjectURL(livePrevObjUrl); } catch (_) {}
+                    livePrevObjUrl = null;
+                }
+                if (liveVideoBlobUrl) {
+                    try { URL.revokeObjectURL(liveVideoBlobUrl); } catch (_) {}
+                    liveVideoBlobUrl = null;
+                }
+                livePrevHasImage = false;
+                liveVideoInfo = null;
+                previewMode = "empty";
+            } else if (previewMode === "resume") {
+                try {
+                    pVideo.pause();
+                    pVideo.removeAttribute("src");
+                    pVideo.load();
+                } catch (_) {}
+                previewMode = livePrevHasImage ? "live_img" : "empty";
+            }
+            syncPreviewCardUI?.();
+        };
+
+        showLivePreviewBlob = (blob) => {
+            if (!blob || !Boolean(state.previewOpen)) return;
+            if (previewMode === "live_video" || liveVideoInfo) return;
+            if (performance.now() - lastH3ccLiveTs < 5000) return;
+            try {
+                const nextUrl = URL.createObjectURL(blob);
+                const oldUrl = livePrevObjUrl;
+                livePrevObjUrl = nextUrl;
+                livePrevHasImage = true;
+                pLiveImg.src = nextUrl;
+                if (oldUrl) {
+                    setTimeout(() => {
+                        try { URL.revokeObjectURL(oldUrl); } catch (_) {}
+                    }, 120);
+                }
+                if (!pVideo.paused) {
+                    try { pVideo.pause(); } catch (_) {}
+                }
+                previewMode = "live_img";
+                syncPreviewCardUI?.();
+            } catch (_) {}
+        };
+
+        let liveVideoBlobUrl = null;
+        let liveVideoReqSeq = 0;
+        resetLivePreviewSeq = () => { liveVideoReqSeq = 0; waitingNextLiveStep = false; };
+
+        const applyLiveVideoBlob = (blob, reqSeq) => {
+            if (!blob || reqSeq !== liveVideoReqSeq) return;
+            const nextUrl = URL.createObjectURL(blob);
+            const prevUrl = liveVideoBlobUrl;
+            liveVideoBlobUrl = nextUrl;
+            previewMode = "live_video";
+            pVideo.loop = true;
+            pVideo.src = nextUrl;
+            syncPreviewAudioPrefsToVideo?.();
+            updateVideoTimeReadout();
+            pVideo.play().catch(() => {
+                armSuppressAudioPrefSave(350);
+                try {
+                    pVideo.muted = true;
+                } catch (_) {}
+                updateAudioControlsVisual(true, state.previewVolume);
+                pVideo.play().catch(() => {});
+            });
+            syncPreviewCardUI?.();
+            if (prevUrl) {
+                setTimeout(() => {
+                    try { URL.revokeObjectURL(prevUrl); } catch (_) {}
+                }, 400);
+            }
+        };
+
+        showLivePreviewVideo = (info) => {
+            if (!info || info.seq == null) return;
+            if (!Boolean(state.previewOpen)) return;
+            const reqSeq = Number(info.seq);
+            if (reqSeq < liveVideoReqSeq) return;
+            liveVideoReqSeq = reqSeq;
+            waitingNextLiveStep = false;
+            lastH3ccLiveTs = performance.now();
+            liveVideoInfo = info;
+            previewFps = Number(info.fps || FPS) || FPS;
+            syncPreviewCardUI?.();
+
+            if (typeof info.video_b64 === "string" && info.video_b64.length > 0) {
+                try {
+                    const bin = atob(info.video_b64);
+                    const bytes = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                    const blob = new Blob([bytes], { type: info.mime || "video/mp4" });
+                    applyLiveVideoBlob(blob, reqSeq);
+                    return;
+                } catch (_) {}
+            }
+
+            const nidStr = String(node.id ?? "");
+            const url = api.apiURL(
+                `/h3_context_chain/live_preview_file?node_id=${encodeURIComponent(nidStr)}&seq=${encodeURIComponent(String(reqSeq))}`
+            );
+            fetch(url, { cache: "no-store" })
+                .then((resp) => (resp.ok ? resp.blob() : null))
+                .then((blob) => applyLiveVideoBlob(blob, reqSeq))
+                .catch(() => {});
+        };
+
         // Build SAMPLER & UPSCALE Bridge-style card
         bridgeCardEl = document.createElement("div");
         bridgeCardEl.className = "h3cc-bridge-card";
@@ -2775,7 +3896,7 @@ function setupContextConditioningUI(node) {
         const rUpSteps = makeBridgeRow("Upscale Steps", numUpSteps.box, "2nd-pass sampling steps");
         const rUpDen = makeBridgeRow("Upscale Denoise", numUpDen.box, "2nd-pass denoise strength");
         const rStripP2 = makeBridgeRow("Strip Refs P2", chkStripP2, "Remove minimax_refs from Pass 2 conditioning to accelerate high-res refinement (safe at low denoise 0.25-0.35)");
-        const rDiskCache = makeBridgeRow("Disk Cond Cache", chkDiskCache, "Persist Conditioning & Ref2VA cache to temp/h3cc_cond_cache (max 8 LRU files) across restarts");
+        const rDiskCache = makeBridgeRow("Disk Cond Cache", chkDiskCache, "Persist Conditioning & Ref2VA cache to ComfyUI/user/h3cc_cache/cond_cache across restarts & crashes");
 
         // Optional CodecOPSD Bridge section (auto-disabled if official ComfyUI-CodecOPSD is not installed)
         const opsdDiv = document.createElement("div");
@@ -2882,6 +4003,212 @@ function setupContextConditioningUI(node) {
         resumeInfoBar.className = "h3cc-b-resume-bar";
         const resumeInfoTxt = document.createElement("span");
         resumeInfoTxt.className = "h3cc-b-resume-info";
+        const resumeActions = document.createElement("div");
+        resumeActions.className = "h3cc-b-resume-actions";
+
+        const btnResumePreview = document.createElement("button");
+        btnResumePreview.type = "button";
+        btnResumePreview.className = "h3cc-b-resume-preview";
+        btnResumePreview.textContent = "Preview";
+        btnResumePreview.title = "Decode & play completed checkpoint in the Preview panel above (TAEH3 / Latent2RGB + Audio VAE)";
+        btnResumePreview.addEventListener("pointerdown", (e) => e.stopPropagation());
+        btnResumePreview.addEventListener("click", (e) => {
+            e.stopPropagation();
+            loadResumePreviewInline?.();
+        });
+
+        let resumePreviewScope = "latest";
+        let lastWinBarKey = "";
+
+        loadResumePreviewInline = async (reqScope = null) => {
+            if (isDecodingResumePreview || !resumeMeta) return;
+            if (reqScope != null) {
+                resumePreviewScope = String(reqScope);
+            }
+            if (!state.previewOpen) {
+                state.previewOpen = true;
+                pushPreviewState?.(true);
+                saveState();
+            }
+            const nidStr = String(node.id ?? "");
+            isDecodingResumePreview = true;
+            syncPreviewCardUI?.();
+            try {
+                const resp = await api.fetchApi("/h3_context_chain/resume_preview", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ node_id: nidStr, scope: resumePreviewScope }),
+                });
+                const data = await resp.json();
+                if (!resp.ok || !data?.ok) {
+                    const errMsg = data?.error || `HTTP ${resp.status}`;
+                    setStatusUI(`Preview err: ${errMsg}`, 0, "error");
+                } else {
+                    resumePreviewInfo = data;
+                    if (data.scope) resumePreviewScope = String(data.scope);
+                    previewFps = Number(data.fps || FPS) || FPS;
+                    const scParam = encodeURIComponent(String(data.scope || "all"));
+                    const url = api.apiURL(
+                        `/h3_context_chain/resume_preview_file?node_id=${encodeURIComponent(nidStr)}&scope=${scParam}&t=${Date.now()}`
+                    );
+                    pVideo.src = url;
+                    syncPreviewAudioPrefsToVideo?.();
+                    previewMode = "resume";
+                    updateVideoTimeReadout();
+                    pVideo.play().catch(() => {
+                        armSuppressAudioPrefSave(350);
+                        try {
+                            pVideo.muted = true;
+                        } catch (_) {}
+                        updateAudioControlsVisual(true, state.previewVolume);
+                        pVideo.play().catch(() => {});
+                    });
+                }
+            } catch (err) {
+                setStatusUI(`Preview err: ${err?.message || err}`, 0, "error");
+            } finally {
+                isDecodingResumePreview = false;
+                syncPreviewCardUI?.();
+            }
+        };
+
+        syncPreviewCardUI = () => {
+            const isOpen = Boolean(state.previewOpen);
+            const is12fps = normalizePreviewFpsMode(state.previewFpsMode) === "12fps";
+            previewCardEl.classList.toggle("is-collapsed", !isOpen);
+            pToggleBtn.textContent = isOpen ? "Hide" : "Show";
+            pFpsBtn.classList.toggle("is-12fps", is12fps);
+            pFpsBtn.textContent = is12fps ? "12fps" : "Fast";
+            pFpsBtn.title = is12fps
+                ? "Live Preview: Smooth 12fps (chunked TAEH3, takes effect on next step). Click to switch back to Fast (~5fps)."
+                : "Live Preview: Fast default (~5fps, lowest overhead). Click to switch to smooth 12fps (takes effect on next step).";
+            pStage.style.height = `${Math.round(state.previewH || DEFAULT_PREV_H)}px`;
+
+            const p1FuseVal = String(wFuse?.value ?? "chained-ccw");
+            const canLoadResume = !isSelfExecuting && p1FuseVal === "chained-ccw" && Boolean(resumeMeta);
+
+            pLoadBtn.classList.toggle("visible", canLoadResume);
+
+            // Render per-window selector buttons (W1, W2, ..., All) for Resume checkpoint preview
+            pWinBar.classList.toggle("visible", isOpen && canLoadResume);
+            if (isOpen && canLoadResume && resumeMeta) {
+                const isP2Stage = String(resumeMeta.stage || "") === "pass2_ccw";
+                const doneCnt = Math.max(1, Number(isP2Stage ? (resumeMeta.p2_completed || 1) : (resumeMeta.p1_completed || 1)));
+                const totCnt = Math.max(doneCnt, Number(isP2Stage ? (resumeMeta.p2_total || doneCnt) : (resumeMeta.p1_total || doneCnt)));
+                const activeScope = resumePreviewInfo?.scope || (resumePreviewScope === "latest" ? `w${doneCnt}` : resumePreviewScope);
+                const wbKey = `${isP2Stage ? "p2" : "p1"}|${doneCnt}|${totCnt}|${activeScope}|${isDecodingResumePreview ? 1 : 0}`;
+                if (wbKey !== lastWinBarKey) {
+                    lastWinBarKey = wbKey;
+                    pWinBar.innerHTML = "";
+                    const pTag = isP2Stage ? "P2 " : "";
+                    for (let k = 1; k <= doneCnt; k++) {
+                        const sc = `w${k}`;
+                        const btn = document.createElement("button");
+                        btn.type = "button";
+                        btn.className = "h3cc-prev-wbtn" + (activeScope === sc ? " active" : "");
+                        btn.textContent = `${pTag}W${k}`;
+                        btn.disabled = isDecodingResumePreview;
+                        btn.title = `Preview ${pTag}Window #${k} only`;
+                        btn.addEventListener("pointerdown", (e) => e.stopPropagation());
+                        btn.addEventListener("click", (e) => {
+                            e.stopPropagation();
+                            loadResumePreviewInline?.(sc);
+                        });
+                        pWinBar.appendChild(btn);
+                    }
+                    if (doneCnt >= 2) {
+                        const btnAll = document.createElement("button");
+                        btnAll.type = "button";
+                        btnAll.className = "h3cc-prev-wbtn" + (activeScope === "all" ? " active" : "");
+                        btnAll.textContent = `All (1–${doneCnt})`;
+                        btnAll.disabled = isDecodingResumePreview;
+                        btnAll.title = `Preview all completed windows (W1–W${doneCnt})`;
+                        btnAll.addEventListener("pointerdown", (e) => e.stopPropagation());
+                        btnAll.addEventListener("click", (e) => {
+                            e.stopPropagation();
+                            loadResumePreviewInline?.("all");
+                        });
+                        pWinBar.appendChild(btnAll);
+                    }
+                }
+            }
+            pLoadBtn.disabled = isDecodingResumePreview;
+            pLoadBtn.textContent = isDecodingResumePreview
+                ? "Decoding..."
+                : previewMode === "resume"
+                    ? "↻ Resume"
+                    : "▶ Resume";
+
+            btnResumePreview.disabled = isDecodingResumePreview;
+            btnResumePreview.textContent = isDecodingResumePreview ? "Decoding..." : "Preview";
+
+            const hasVideoPlayer =
+                (previewMode === "live_video" && Boolean(liveVideoInfo)) ||
+                (previewMode === "resume" && Boolean(resumePreviewInfo));
+            pLiveImg.classList.toggle("visible", previewMode === "live_img" && livePrevHasImage);
+            pVideo.classList.toggle("visible", hasVideoPlayer);
+            pControls.classList.toggle("visible", isOpen && hasVideoPlayer);
+
+            const isEmptyView =
+                (previewMode === "empty") ||
+                (previewMode === "live_img" && !livePrevHasImage) ||
+                (previewMode === "live_video" && !liveVideoInfo) ||
+                (previewMode === "resume" && !resumePreviewInfo);
+            pEmpty.classList.toggle("hidden", !isEmptyView);
+            pEmptyCta.classList.toggle("visible", isEmptyView && canLoadResume);
+            pEmptyCta.disabled = isDecodingResumePreview;
+            if (isEmptyView && canLoadResume) {
+                const st = String(resumeMeta?.stage || "");
+                const stLabel = st === "pass1_ccw"
+                    ? `P1 W${resumeMeta.p1_completed}/${resumeMeta.p1_total}`
+                    : st === "pass1_done"
+                        ? `P1 Done (${resumeMeta.p1_total}W)`
+                        : `P2 W${resumeMeta.p2_completed}/${resumeMeta.p2_total}`;
+                pEmptyTxt.textContent = `Saved checkpoint: ${stLabel}`;
+                pEmptyCta.textContent = isDecodingResumePreview ? "Decoding..." : "▶ Preview Saved Video & Audio";
+            } else {
+                pEmptyTxt.textContent = "Live sampling preview / Resume playback";
+            }
+
+            pBadge.className = "h3cc-prev-badge";
+            if (!isOpen) {
+                pBadge.textContent = isSelfExecuting ? "Off (Hidden)" : "Hidden";
+            } else if (isDecodingResumePreview) {
+                pBadge.classList.add("live");
+                pBadge.textContent = "Decoding TAEH3 / Audio...";
+            } else if (isSelfExecuting && waitingNextLiveStep) {
+                pBadge.classList.add("live");
+                pBadge.textContent = "LIVE (Next step...)";
+            } else if (previewMode === "live_video" && liveVideoInfo) {
+                const lv = liveVideoInfo;
+                const stLbl = lv.label ? `${lv.label} ` : "";
+                const stepStr = lv.step && lv.total_steps ? `${lv.step}/${lv.total_steps}` : "";
+                const decTxt = lv.decoder || "Latent2RGB";
+                const audTxt = lv.has_audio ? " + Audio" : "";
+                pBadge.classList.add(isSelfExecuting ? "live" : (lv.has_audio ? "resume" : "resume-noaudio"));
+                pBadge.textContent = `${isSelfExecuting ? "LIVE" : "DONE"} ${stLbl}${stepStr} • ${decTxt}${audTxt}`.trim();
+                const msTxt = lv.elapsed_ms ? ` • ${lv.elapsed_ms}ms` : "";
+                pHintEl.textContent = `${Number(lv.duration_sec || 0).toFixed(2)}s (${lv.frames || 0}f)${msTxt}`;
+            } else if (previewMode === "live_img" && isSelfExecuting) {
+                pBadge.classList.add("live");
+                pBadge.textContent = "LIVE Sampling";
+            } else if (previewMode === "resume" && resumePreviewInfo) {
+                const decTxt = resumePreviewInfo.video_decoder || "Latent2RGB";
+                pBadge.classList.add(resumePreviewInfo.has_audio ? "resume" : "resume-noaudio");
+                pBadge.textContent = `${resumePreviewInfo.stage_label || "Resume"} • ${decTxt}${resumePreviewInfo.has_audio ? " + Audio" : ""}`;
+                pHintEl.textContent = resumePreviewInfo.used_taeh3
+                    ? `TAEH3 • ${Number(resumePreviewInfo.duration_sec || 0).toFixed(2)}s (${resumePreviewInfo.frames || 0}f)`
+                    : `Latent2RGB • ${Number(resumePreviewInfo.duration_sec || 0).toFixed(2)}s (taeh3.safetensors in vae_approx for HD)`;
+            } else if (previewMode === "live_img" && livePrevHasImage) {
+                pBadge.textContent = canLoadResume ? "Last Frame (Resume Ready)" : "Last Frame";
+            } else if (canLoadResume) {
+                pBadge.classList.add("resume-noaudio");
+                pBadge.textContent = "Resume Ready";
+            } else {
+                pBadge.textContent = "Idle";
+            }
+        };
+
         const btnResumeClear = document.createElement("button");
         btnResumeClear.type = "button";
         btnResumeClear.className = "h3cc-b-resume-clear";
@@ -2900,10 +4227,12 @@ function setupContextConditioningUI(node) {
             resumeMeta = null;
             state.resumeEnabled = false;
             state.resumeFrom = "auto";
+            clearResumePreviewMedia?.(true);
             saveState();
             syncAioControls?.();
         });
-        resumeInfoBar.append(resumeInfoTxt, btnResumeClear);
+        resumeActions.append(btnResumePreview, btnResumeClear);
+        resumeInfoBar.append(resumeInfoTxt, resumeActions);
 
         const rebuildResumeFromOptions = (meta) => {
             const curVal = String(state.resumeFrom || "auto");
@@ -2964,6 +4293,9 @@ function setupContextConditioningUI(node) {
                     state.resumeFrom = "auto";
                 }
                 saveState();
+            }
+            if (!resumeMeta) {
+                clearResumePreviewMedia?.(true);
             }
             rebuildResumeFromOptions(resumeMeta);
             syncAioControls?.();
@@ -3115,6 +4447,7 @@ function setupContextConditioningUI(node) {
                 defOn ? `Def ${Number(wDefStr?.value ?? 1.0).toFixed(2)}` : "Def OFF",
             ];
             bSummary.textContent = parts.join(" • ");
+            syncPreviewCardUI?.();
         };
     }
 
@@ -3231,22 +4564,130 @@ function setupContextConditioningUI(node) {
     footerEl.className = "h3cc-footer";
     footerEl.innerHTML = isAIO ? "<span>All-in-One: <b>Conditioning → Sampler → Upscale → Decode → Deflicker</b></span><span>Pass-1 Audio Safe</span>" : "<span>Connect <b>model</b> directly (auto H3 Context Windows) or wire ctx_len/ov</span><span>split_conds = True</span>";
 
+    // --- Main Split Container (Left: Params/Preview/Sampler | Right: Window Timeline & Prompts) ---
+    const mainSplitEl = document.createElement("div");
+    mainSplitEl.className = "h3cc-main";
+
+    const leftColEl = document.createElement("div");
+    leftColEl.className = "h3cc-col-left";
     if (bridgeCardEl) {
-        root.append(topBar, statusBar, paramsBox, bridgeCardEl, timelineEl, tlHandle, fitBarEl, promptFrame, footerEl);
+        leftColEl.append(paramsBox, previewCardEl, bridgeCardEl);
     } else {
-        root.append(topBar, statusBar, paramsBox, timelineEl, tlHandle, fitBarEl, promptFrame, footerEl);
+        leftColEl.append(paramsBox);
+    }
+
+    const colSplitterEl = document.createElement("div");
+    colSplitterEl.className = "h3cc-col-splitter";
+    colSplitterEl.title = "Drag left/right to resize columns (double-click to reset)";
+    const colGripEl = document.createElement("div");
+    colGripEl.className = "h3cc-col-grip";
+    colSplitterEl.appendChild(colGripEl);
+
+    const rightColEl = document.createElement("div");
+    rightColEl.className = "h3cc-col-right";
+    rightColEl.append(timelineEl, tlHandle, fitBarEl, promptFrame);
+
+    mainSplitEl.append(leftColEl, colSplitterEl, rightColEl);
+    root.append(topBar, statusBar, mainSplitEl, footerEl);
+
+    const applyLayoutUI = () => {
+        const isSide = (state.layout || "side") === "side";
+        mainSplitEl.classList.toggle("is-side", isSide);
+        mainSplitEl.classList.toggle("is-stack", !isSide);
+        const pct = clampNum(state.leftColPct, MIN_LEFT_PCT, MAX_LEFT_PCT, DEFAULT_LEFT_PCT);
+        leftColEl.style.flexBasis = isSide ? `${pct}%` : "";
+        layoutBtn.classList.toggle("is-side", isSide);
+        layoutBtn.textContent = isSide ? "⇆ Side" : "⇅ Stack";
+    };
+
+    layoutBtn.addEventListener("pointerdown", (e) => e.stopPropagation());
+    layoutBtn.addEventListener("mousedown", (e) => e.stopPropagation());
+    layoutBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const nextLayout = (state.layout || "side") === "side" ? "stack" : "side";
+        state.layout = nextLayout;
+        state.layoutExplicit = true;
+        applyLayoutUI();
+        const curW = isSizePair(node.size) ? Number(node.size[0]) || DEFAULT_SIDE_W : DEFAULT_SIDE_W;
+        const curH = isSizePair(node.size) ? Number(node.size[1]) || DEFAULT_SIDE_H : DEFAULT_SIDE_H;
+        if (nextLayout === "side" && curW < 760) {
+            const nw = DEFAULT_SIDE_W;
+            const nh = Math.max(440, curH);
+            state.size = [nw, nh];
+            node.setSize([nw, nh]);
+        } else if (nextLayout === "stack" && curW > 700) {
+            const nw = DEFAULT_W;
+            const nh = Math.max(440, curH);
+            state.size = [nw, nh];
+            node.setSize([nw, nh]);
+        }
+        saveState();
+        ioCtrl.refreshCanvasIfCollapsed();
+        node.setDirtyCanvas?.(true, true);
+    });
+
+    // Horizontal column splitter drag
+    {
+        let draggingCol = false;
+        let startX = 0;
+        let startPct = DEFAULT_LEFT_PCT;
+        colSplitterEl.addEventListener("pointerdown", (e) => {
+            if (e.button !== 0) return;
+            e.preventDefault();
+            e.stopPropagation();
+            draggingCol = true;
+            startX = e.clientX;
+            startPct = clampNum(state.leftColPct, MIN_LEFT_PCT, MAX_LEFT_PCT, DEFAULT_LEFT_PCT);
+            colSplitterEl.classList.add("active");
+            colSplitterEl.setPointerCapture?.(e.pointerId);
+        });
+        colSplitterEl.addEventListener("pointermove", (e) => {
+            if (!draggingCol) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const totalW = Math.max(200, mainSplitEl.getBoundingClientRect().width || mainSplitEl.clientWidth || 800);
+            const dx = e.clientX - startX;
+            const nextPct = clampNum(startPct + (dx / totalW) * 100, MIN_LEFT_PCT, MAX_LEFT_PCT, DEFAULT_LEFT_PCT);
+            state.leftColPct = Math.round(nextPct * 10) / 10;
+            leftColEl.style.flexBasis = `${state.leftColPct}%`;
+        });
+        const finishCol = (e) => {
+            if (!draggingCol) return;
+            draggingCol = false;
+            colSplitterEl.classList.remove("active");
+            try { colSplitterEl.releasePointerCapture?.(e.pointerId); } catch (_) {}
+            saveState();
+        };
+        colSplitterEl.addEventListener("pointerup", finishCol);
+        colSplitterEl.addEventListener("pointercancel", finishCol);
+        colSplitterEl.addEventListener("dblclick", (e) => {
+            e.stopPropagation();
+            state.leftColPct = DEFAULT_LEFT_PCT;
+            applyLayoutUI();
+            saveState();
+        });
     }
 
     // Prevent canvas zoom/key hijacking inside interactive areas
     for (const evName of ["wheel", "keydown", "keyup", "keypress"]) {
         root.addEventListener(evName, (e) => {
-            if (
-                e.target &&
-                (e.target.tagName === "TEXTAREA" ||
-                    e.target.tagName === "INPUT" ||
-                    e.target.tagName === "SELECT" ||
+            if (!e.target) return;
+            if (evName === "wheel") {
+                if (
                     scrollEl.contains(e.target) ||
-                    timelineEl.contains(e.target))
+                    timelineEl.contains(e.target) ||
+                    (leftColEl.contains(e.target) && leftColEl.scrollHeight > leftColEl.clientHeight + 2)
+                ) {
+                    e.stopPropagation();
+                }
+                return;
+            }
+            if (
+                e.target.tagName === "TEXTAREA" ||
+                e.target.tagName === "INPUT" ||
+                e.target.tagName === "SELECT" ||
+                scrollEl.contains(e.target) ||
+                timelineEl.contains(e.target)
             ) {
                 e.stopPropagation();
             }
@@ -3255,6 +4696,7 @@ function setupContextConditioningUI(node) {
 
     // --- Apply Section Heights ---
     const applySectionHeights = () => {
+        applyLayoutUI();
         timelineEl.style.height = `${Math.round(state.timelineH)}px`;
         globalTextarea.style.height = `${Math.round(state.globalPromptH)}px`;
     };
@@ -3877,7 +5319,7 @@ function setupContextConditioningUI(node) {
     });
     if (domWidget) {
         // Keep computeSize constant so LiteGraph (Nodes 1.0) never enters an infinite growth loop
-        domWidget.computeSize = (width) => [Math.max(MIN_W, width || DEFAULT_W), MIN_DOM_H];
+        domWidget.computeSize = () => [MIN_W, MIN_DOM_H];
         domWidget.computeLayoutSize = () => ({
             minWidth: MIN_W,
             minHeight: MIN_DOM_H,
@@ -3916,7 +5358,7 @@ function setupContextConditioningUI(node) {
     const prevOnResize = node.onResize;
     node.onResize = function (size) {
         if (isSizePair(size)) {
-            state.size = [Math.max(MIN_W, Math.round(size[0])), Math.max(440, Math.round(size[1]))];
+            state.size = [Math.max(MIN_W, Math.round(size[0])), Math.max(360, Math.round(size[1]))];
             saveState();
         }
         ioCtrl.refreshCanvasIfCollapsed();
@@ -4043,8 +5485,18 @@ function setupContextConditioningUI(node) {
         syncLinkedInputsAndControls();
         rebuildWindows(true);
         ioCtrl.applyCollapse(true);
+        syncPreviewAudioPrefsToVideo?.();
+        pushPreviewState?.(Boolean(state.previewOpen));
         if (isSizePair(state.size)) {
-            node.setSize([Math.max(MIN_W, state.size[0]), Math.max(440, state.size[1])]);
+            let nw = Math.max(MIN_W, state.size[0]);
+            let nh = Math.max(360, state.size[1]);
+            if (state.layout === "side" && !state.layoutExplicit && nw < 760) {
+                nw = DEFAULT_SIDE_W;
+                state.layoutExplicit = true;
+                state.size = [nw, nh];
+                saveState();
+            }
+            node.setSize([nw, nh]);
         }
     };
 
@@ -4152,6 +5604,8 @@ function setupContextConditioningUI(node) {
         ownSamplerActive = false;
         ownSamplerFinished = false;
         activeExecutingNodeId = null;
+        resetLivePreviewSeq?.();
+        pushPreviewState?.(Boolean(state.previewOpen));
         setActiveTimelineWindow(-1);
     };
 
@@ -4159,6 +5613,61 @@ function setupContextConditioningUI(node) {
         const d = ev?.detail || {};
         if (!d.node_id || String(d.node_id) !== String(node.id)) return;
         applyResumeMeta?.(d.exists ? d.meta : null, !d.exists);
+    };
+
+    const clearNativeNodePreview = () => {
+        try {
+            const nid = node?.id;
+            if (nid != null) {
+                if (app?.nodePreviewImages && app.nodePreviewImages[nid]) {
+                    delete app.nodePreviewImages[nid];
+                }
+                if (app?.nodePreviewImages && app.nodePreviewImages[String(nid)]) {
+                    delete app.nodePreviewImages[String(nid)];
+                }
+            }
+        } catch (_) {}
+    };
+
+    const onLiveBinaryPreview = (ev) => {
+        if (!isLiveGraphNode(node)) return;
+        const d = ev?.detail;
+        if (!d) return;
+        let blob = null;
+        let targetId = null;
+        if (d instanceof Blob) {
+            blob = d;
+        } else if (typeof d === "object") {
+            blob = d.blob instanceof Blob ? d.blob : null;
+            const meta = d.metadata && typeof d.metadata === "object" ? d.metadata : null;
+            targetId =
+                meta?.display_node ??
+                meta?.node_id ??
+                meta?.node ??
+                d.display_node ??
+                d.node_id ??
+                d.node ??
+                null;
+        }
+        if (!blob) return;
+        const selfIdStr = String(node.id);
+        const isForSelf = targetId != null
+            ? String(targetId) === selfIdStr
+            : (isSelfExecuting || activeExecutingNodeId === selfIdStr);
+        if (!isForSelf) return;
+        clearNativeNodePreview();
+        if (!Boolean(state.previewOpen)) return;
+        showLivePreviewBlob?.(blob);
+    };
+
+    const onH3ccLivePreview = (ev) => {
+        if (!isLiveGraphNode(node)) return;
+        const d = ev?.detail || {};
+        if (!d.node_id || String(d.node_id) !== String(node.id)) return;
+        if (d.seq == null) return;
+        clearNativeNodePreview();
+        if (!Boolean(state.previewOpen)) return;
+        showLivePreviewVideo?.(d);
     };
 
     const onH3ccProgress = (ev) => {
@@ -4198,7 +5707,9 @@ function setupContextConditioningUI(node) {
             ranInCurrentQueue = true;
             ownSamplerActive = false;
             ownSamplerFinished = false;
+            pushPreviewState?.(Boolean(state.previewOpen));
             setStatusUI("Starting...", 0.02, "running");
+            syncPreviewCardUI?.();
             return;
         }
 
@@ -4244,6 +5755,7 @@ function setupContextConditioningUI(node) {
             ranInCurrentQueue = false;
             ownSamplerFinished = true;
             rollAioSeedIfRandom?.();
+            syncPreviewCardUI?.();
         }
     };
 
@@ -4284,6 +5796,9 @@ function setupContextConditioningUI(node) {
         api.addEventListener("execution_start", onExecStart);
         api.addEventListener("h3cc_progress", onH3ccProgress);
         api.addEventListener("h3cc_resume_updated", onH3ccResumeUpdated);
+        api.addEventListener("b_preview", onLiveBinaryPreview);
+        api.addEventListener("b_preview_with_metadata", onLiveBinaryPreview);
+        api.addEventListener("h3cc_live_preview", onH3ccLivePreview);
         api.addEventListener("executing", onExecuting);
         api.addEventListener("progress", onGlobalProgress);
         api.addEventListener("execution_success", onExecSuccess);
@@ -4314,12 +5829,17 @@ function setupContextConditioningUI(node) {
             api.removeEventListener("execution_start", onExecStart);
             api.removeEventListener("h3cc_progress", onH3ccProgress);
             api.removeEventListener("h3cc_resume_updated", onH3ccResumeUpdated);
+            api.removeEventListener("b_preview", onLiveBinaryPreview);
+            api.removeEventListener("b_preview_with_metadata", onLiveBinaryPreview);
+            api.removeEventListener("h3cc_live_preview", onH3ccLivePreview);
             api.removeEventListener("executing", onExecuting);
             api.removeEventListener("progress", onGlobalProgress);
             api.removeEventListener("execution_success", onExecSuccess);
             api.removeEventListener("execution_error", onExecError);
             api.removeEventListener("execution_interrupted", onExecInterrupted);
         }
+        cleanupPreviewListeners?.();
+        clearResumePreviewMedia?.(false);
         ioCtrl.cleanup();
         if (prevOnRemoved) return prevOnRemoved.apply(this, arguments);
     };
@@ -4330,12 +5850,25 @@ function setupContextConditioningUI(node) {
     syncLinkedInputsAndControls();
     rebuildWindows(true);
     ioCtrl.applyCollapse(true);
-    setTimeout(() => refreshResumeStatus?.(), 150);
+    setTimeout(() => {
+        refreshResumeStatus?.();
+        pushPreviewState?.(Boolean(state.previewOpen));
+    }, 150);
 
     if (isSizePair(state.size)) {
-        node.setSize([Math.max(MIN_W, state.size[0]), Math.max(440, state.size[1])]);
-    } else if (!isSizePair(node.size) || node.size[0] < DEFAULT_W || node.size[1] < DEFAULT_H) {
-        node.setSize([Math.max(DEFAULT_W, node.size?.[0] || 0), Math.max(DEFAULT_H, node.size?.[1] || 0)]);
+        let nw = Math.max(MIN_W, state.size[0]);
+        let nh = Math.max(360, state.size[1]);
+        if (state.layout === "side" && !state.layoutExplicit && nw < 760) {
+            nw = DEFAULT_SIDE_W;
+            state.layoutExplicit = true;
+            state.size = [nw, nh];
+            saveState();
+        }
+        node.setSize([nw, nh]);
+    } else {
+        const initW = (state.layout || "side") === "side" ? DEFAULT_SIDE_W : DEFAULT_W;
+        const initH = (state.layout || "side") === "side" ? DEFAULT_SIDE_H : DEFAULT_H;
+        node.setSize([Math.max(initW, node.size?.[0] || 0), Math.max(initH, node.size?.[1] || 0)]);
     }
 }
 
@@ -4405,6 +5938,21 @@ app.registerExtension({
             const res = origSerialize ? origSerialize.apply(this, arguments) : undefined;
             if (o && typeof o === "object") {
                 sanitizeNullMetadataProps(o.properties);
+                for (const key of ["inputs", "outputs"]) {
+                    const liveArr = this[key];
+                    const serArr = o[key];
+                    if (Array.isArray(serArr)) {
+                        for (let i = 0; i < serArr.length; i++) {
+                            const s = serArr[i];
+                            if (!s || typeof s !== "object") continue;
+                            if (s.pos !== undefined) delete s.pos;
+                            const origLbl = liveArr?.[i]?.__h3ccOrigLabel;
+                            if (s.label === " " && typeof origLbl === "string" && origLbl.trim()) {
+                                s.label = origLbl;
+                            }
+                        }
+                    }
+                }
             }
             return res;
         };
