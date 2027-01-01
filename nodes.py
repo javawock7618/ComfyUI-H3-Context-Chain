@@ -4113,35 +4113,6 @@ class ComfyUIH3ContextChain:
             w_text = str(ext_p) if ext_p is not None else (window_prompts[i] if i < len(window_prompts) else "")
             resolved_prompts.append(_join_prompts(global_prompt, w_text, prompt_join_mode))
 
-        # Handle Audio-Driven (ref_audio_1) with CPU LRU cache
-        driven_audio_lat = None
-        driven_raw_audio = None
-        use_driven_audio = False
-        ref_audio_1 = kwargs.get("ref_audio_1")
-        if ref_audio_1 is not None and str(audio_mode) == "driven":
-            use_driven_audio = True
-            driven_raw_audio = ref_audio_1
-            init_v, init_a = latent["samples"].unbind()
-            tgt_aud_t = int(init_a.shape[-1])
-            aud_cache_key = (id(vae_audio), _fingerprint_audio(ref_audio_1), tgt_aud_t)
-            cached_aud_lat = _H3CC_DRIVEN_AUDIO_CACHE.get(aud_cache_key)
-            if cached_aud_lat is not None:
-                _H3CC_DRIVEN_AUDIO_CACHE.move_to_end(aud_cache_key)
-                enc_a = cached_aud_lat.to(device=init_a.device, dtype=init_a.dtype)
-                logging.info("[H3-Context-Chain] Driven audio latent cache HIT (target_t=%d)", tgt_aud_t)
-            else:
-                enc_a = _prepare_driven_audio_latent(vae_audio, ref_audio_1, tgt_aud_t, device=init_a.device)
-                _lru_put(_H3CC_DRIVEN_AUDIO_CACHE, aud_cache_key, enc_a.detach().to("cpu"), _H3CC_DRIVEN_AUDIO_CACHE_MAX)
-            driven_audio_lat = enc_a.to(device=init_a.device, dtype=init_a.dtype)
-            strength_a = float(max(0.0, min(1.0, float(audio_driven_strength))))
-            latent["samples"] = comfy.nested_tensor.NestedTensor((init_v, driven_audio_lat))
-            logging.info(
-                "[H3-Context-Chain] Audio mode=driven (ref_audio_1): audio latent shape=%s (target_t=%d, strength=%.2f)",
-                tuple(driven_audio_lat.shape),
-                tgt_aud_t,
-                strength_a,
-            )
-
         # Ensure HTTP status route is registered once PromptServer is ready
         _register_h3cc_routes()
 
@@ -4159,6 +4130,176 @@ class ComfyUIH3ContextChain:
             else:
                 logging.warning(
                     "[H3-Context-Chain] enable_codecopsd=True but official ComfyUI-CodecOPSD Ref2VA nodes were not found; falling back to standard Ref2VA."
+                )
+
+        # Pre-resolve Pass 1 & Pass 2 resume targets BEFORE conditioning so completed windows are skipped
+        do_upscale = bool(enable_latent_upscale) and (latent_upscale_model is not None)
+        skip_pass1 = False
+        p1_resume_idx = 0
+        p1_resume_v = None
+        p1_resume_a = None
+        if resume_ckpt is not None:
+            ck_stage = str(resume_ckpt.get("stage", ""))
+            ck_p1_wins = [tuple(x) for x in (resume_ckpt.get("p1_windows") or [])]
+            ck_p1_done = int(resume_ckpt.get("p1_completed", 0) or 0)
+            ck_p1_v = resume_ckpt.get("p1_out_v")
+            ck_p1_a = resume_ckpt.get("p1_out_a")
+
+            if resume_from == "pass2" and ck_stage in ("pass1_done", "pass2_ccw") and isinstance(ck_p1_v, torch.Tensor):
+                skip_pass1 = True
+            elif resume_from == "auto" and ck_stage in ("pass1_done", "pass2_ccw") and isinstance(ck_p1_v, torch.Tensor):
+                skip_pass1 = True
+            elif use_ccw and ck_p1_wins == list(windows) and isinstance(ck_p1_v, torch.Tensor):
+                if resume_from == "auto":
+                    if 0 < ck_p1_done < num_windows:
+                        p1_resume_idx = ck_p1_done
+                        p1_resume_v = ck_p1_v
+                        p1_resume_a = ck_p1_a
+                elif resume_from.startswith("p1_w"):
+                    try:
+                        req_w = int(resume_from[4:])
+                    except Exception:
+                        req_w = 1
+                    # 1-indexed window k means W1..W{k-1} are kept, resume from index k-1
+                    if 2 <= req_w <= min(num_windows, ck_p1_done + 1):
+                        p1_resume_idx = req_w - 1
+                        p1_resume_v = ck_p1_v
+                        p1_resume_a = ck_p1_a
+
+        def _compute_pass2_plan(opsd_active: bool):
+            up_w_v = max(CANVAS_MULTIPLE, round((w_px * float(upscale_scale)) / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            up_h_v = max(CANVAS_MULTIPLE, round((h_px * float(upscale_scale)) / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
+            raw_f = str(upscale_fuse_method or "same").strip()
+            p2_f = str(fuse_method) if raw_f in ("", "same", "None") else raw_f
+            p2_cl = aligned_ctx_len
+            p2_co = aligned_ctx_ov
+            p2_cl_lat = ctx_len_lat
+            p2_co_lat = ctx_ov_lat
+            eff_strip = bool(strip_refs_pass2) or opsd_active
+            vram_cap = _calc_pass2_vram_cap_frames(up_w_v, up_h_v, strip_refs_pass2=eff_strip)
+            guard_note = None
+            if vram_cap > 0 and aligned_frames > vram_cap:
+                if p2_f == "none" and raw_f in ("", "same", "None"):
+                    p2_f = "chained-ccw"
+                    p2_cl = vram_cap
+                    p2_co = _calc_pass2_guard_overlap(p2_cl, aligned_ctx_ov)
+                    guard_note = ("switch", p2_cl, aligned_ctx_ov, p2_co)
+                elif p2_f != "none" and p2_cl > vram_cap:
+                    p2_cl = vram_cap
+                    p2_co = _calc_pass2_guard_overlap(p2_cl, aligned_ctx_ov)
+                    guard_note = ("cap", p2_cl, aligned_ctx_ov, p2_co)
+                p2_inf = compute_h3_static_windows(aligned_frames, p2_cl, p2_co)
+                p2_cl = p2_inf["aligned_ctx_len"]
+                p2_co = p2_inf["aligned_ctx_ov"]
+                p2_cl_lat = p2_inf["ctx_len_lat"]
+                p2_co_lat = p2_inf["ctx_ov_lat"]
+                p2_wins = p2_inf["windows"]
+            else:
+                p2_wins = info["windows"]
+            p2_un = p2_f == "none"
+            p2_uc = p2_f == "chained-ccw"
+            p2_nw = 1 if p2_un else len(p2_wins)
+            p2_ri = 0
+            p2_rv = None
+            if (
+                skip_pass1
+                and resume_ckpt is not None
+                and resume_from == "auto"
+                and p2_uc
+                and str(resume_ckpt.get("stage", "")) == "pass2_ccw"
+                and int(resume_ckpt.get("up_w", -1)) == int(up_w_v)
+                and int(resume_ckpt.get("up_h", -1)) == int(up_h_v)
+                and [tuple(x) for x in (resume_ckpt.get("p2_windows") or [])] == list(p2_wins)
+                and isinstance(resume_ckpt.get("p2_out_v"), torch.Tensor)
+            ):
+                ck_p2_done = int(resume_ckpt.get("p2_completed", 0) or 0)
+                if 0 < ck_p2_done < p2_nw:
+                    p2_ri = ck_p2_done
+                    p2_rv = resume_ckpt["p2_out_v"]
+            return {
+                "up_w": up_w_v,
+                "up_h": up_h_v,
+                "p2_fuse": p2_f,
+                "p2_ctx_len": p2_cl,
+                "p2_ctx_ov": p2_co,
+                "p2_ctx_len_lat": p2_cl_lat,
+                "p2_ctx_ov_lat": p2_co_lat,
+                "p2_windows": p2_wins,
+                "p2_use_none": p2_un,
+                "p2_use_ccw": p2_uc,
+                "p2_num_windows": p2_nw,
+                "p2_resume_idx": p2_ri,
+                "p2_resume_v": p2_rv,
+                "guard_note": guard_note,
+            }
+
+        def _compute_needed_cond_indices(p2_plan_dict):
+            if skip_pass1:
+                if not do_upscale:
+                    return set(), False
+                need_refs_p2 = not (bool(strip_refs_pass2) or use_opsd)
+                if p2_plan_dict["p2_use_ccw"]:
+                    p2_wins = p2_plan_dict["p2_windows"]
+                    p2_nw = p2_plan_dict["p2_num_windows"]
+                    p2_ri = p2_plan_dict["p2_resume_idx"]
+                    needed = set()
+                    for j in range(p2_ri, p2_nw):
+                        s_l, e_l = p2_wins[j]
+                        c_idx = _select_ccw_cond_index(
+                            win_idx=j,
+                            num_windows=p2_nw,
+                            num_conds=num_windows,
+                            s_lat=s_l,
+                            e_lat=e_l,
+                            total_lat=info["total_lat"],
+                            cond_windows=windows,
+                        )
+                        needed.add(c_idx)
+                    return needed, need_refs_p2
+                return set(range(num_windows)), need_refs_p2
+            if use_ccw and p1_resume_idx > 0 and not do_upscale:
+                return set(range(p1_resume_idx, num_windows)), True
+            return set(range(num_windows)), True
+
+        p2_plan = _compute_pass2_plan(use_opsd) if do_upscale else None
+        needed_cond_indices, need_ref_blocks = _compute_needed_cond_indices(p2_plan)
+        if len(needed_cond_indices) < num_windows:
+            logging.info(
+                "[H3-Context-Chain] Resume conditioning skip active: encoding only %d/%d window(s) (needed=%s, need_refs=%s).",
+                len(needed_cond_indices),
+                num_windows,
+                sorted(i + 1 for i in needed_cond_indices),
+                need_ref_blocks,
+            )
+
+        # Handle Audio-Driven (ref_audio_1) with CPU LRU cache (skipped when Pass 1 is skipped via Resume)
+        driven_audio_lat = None
+        driven_raw_audio = None
+        use_driven_audio = False
+        ref_audio_1 = kwargs.get("ref_audio_1")
+        if ref_audio_1 is not None and str(audio_mode) == "driven":
+            use_driven_audio = True
+            driven_raw_audio = ref_audio_1
+            if not skip_pass1:
+                init_v, init_a = latent["samples"].unbind()
+                tgt_aud_t = int(init_a.shape[-1])
+                aud_cache_key = (id(vae_audio), _fingerprint_audio(ref_audio_1), tgt_aud_t)
+                cached_aud_lat = _H3CC_DRIVEN_AUDIO_CACHE.get(aud_cache_key)
+                if cached_aud_lat is not None:
+                    _H3CC_DRIVEN_AUDIO_CACHE.move_to_end(aud_cache_key)
+                    enc_a = cached_aud_lat.to(device=init_a.device, dtype=init_a.dtype)
+                    logging.info("[H3-Context-Chain] Driven audio latent cache HIT (target_t=%d)", tgt_aud_t)
+                else:
+                    enc_a = _prepare_driven_audio_latent(vae_audio, ref_audio_1, tgt_aud_t, device=init_a.device)
+                    _lru_put(_H3CC_DRIVEN_AUDIO_CACHE, aud_cache_key, enc_a.detach().to("cpu"), _H3CC_DRIVEN_AUDIO_CACHE_MAX)
+                driven_audio_lat = enc_a.to(device=init_a.device, dtype=init_a.dtype)
+                strength_a = float(max(0.0, min(1.0, float(audio_driven_strength))))
+                latent["samples"] = comfy.nested_tensor.NestedTensor((init_v, driven_audio_lat))
+                logging.info(
+                    "[H3-Context-Chain] Audio mode=driven (ref_audio_1): audio latent shape=%s (target_t=%d, strength=%.2f)",
+                    tuple(driven_audio_lat.shape),
+                    tgt_aud_t,
+                    strength_a,
                 )
 
         # Build content-addressed fingerprints for per-window & shared Ref2VA caching
@@ -4220,32 +4361,38 @@ class ComfyUIH3ContextChain:
         ]
 
         ran_conditioning_encode = False
-        combined_cond = None
+        combined_cond = [] if not needed_cond_indices else None
+        if combined_cond is not None:
+            _send_h3cc_progress(unique_id, "Conditioning (resume skipped)", 0.20, -1, num_windows)
 
-        # --- Path A: Optional CodecOPSD (per-window RAM + Disk LRU cache) ---
-        if use_opsd:
+        # --- Path A: Optional CodecOPSD (per-window RAM + Disk LRU cache, skipping completed resume windows) ---
+        if combined_cond is None and use_opsd:
             opsd_imgs = None
             opsd_vids = None
             opsd_vauds = None
             opsd_auds = None
-            opsd_combined = []
+            opsd_per_win = [None] * num_windows
             opsd_ram_hits = 0
             opsd_disk_hits = 0
             opsd_encoded = 0
+            opsd_resume_skipped = 0
             try:
                 for i, full_prompt in enumerate(resolved_prompts):
                     _check_interrupted()
+                    if i not in needed_cond_indices:
+                        opsd_resume_skipped += 1
+                        continue
                     w_ram_key = (id(clip), id(vae_video), id(vae_audio), opsd_ref_sig_ram, full_prompt)
                     w_disk_key = _make_stable_disk_key([opsd_ref_sig_disk, full_prompt]) if bool(enable_disk_cache) else None
 
                     cached_w = _H3CC_OPSD_WIN_CACHE.get(w_ram_key)
                     if cached_w is not None:
                         _H3CC_OPSD_WIN_CACHE.move_to_end(w_ram_key)
-                        cond_i = _clone_cond_list(cached_w)
+                        opsd_per_win[i] = cached_w
                         opsd_ram_hits += 1
                     elif w_disk_key is not None and (disk_w := _disk_cache_get(w_disk_key, prefix="opsd_", expected_type=list)) is not None:
                         _lru_put(_H3CC_OPSD_WIN_CACHE, w_ram_key, disk_w, _H3CC_OPSD_WIN_CACHE_MAX)
-                        cond_i = _clone_cond_list(disk_w)
+                        opsd_per_win[i] = disk_w
                         opsd_disk_hits += 1
                     else:
                         if opsd_imgs is None:
@@ -4284,17 +4431,22 @@ class ComfyUIH3ContextChain:
                         _lru_put(_H3CC_OPSD_WIN_CACHE, w_ram_key, cond_cpu, _H3CC_OPSD_WIN_CACHE_MAX)
                         if w_disk_key is not None:
                             _disk_cache_put(w_disk_key, cond_cpu, prefix="opsd_")
-                        cond_i = _clone_cond_list(cond_cpu)
-                    opsd_combined.extend(cond_i)
+                        opsd_per_win[i] = cond_cpu
 
+                first_opsd = next((c for c in opsd_per_win if c is not None), None)
+                opsd_combined = []
+                if first_opsd is not None:
+                    for i in range(num_windows):
+                        src_c = opsd_per_win[i] if opsd_per_win[i] is not None else first_opsd
+                        opsd_combined.extend(_clone_cond_list(src_c))
                 combined_cond = opsd_combined
                 total_hits = opsd_ram_hits + opsd_disk_hits
                 if opsd_encoded == 0:
                     tag = "disk cache" if opsd_disk_hits > 0 and opsd_ram_hits == 0 else "cached"
                     _send_h3cc_progress(unique_id, f"CodecOPSD Cond ({tag})", 0.20, -1, num_windows)
                 logging.info(
-                    "[H3-Context-Chain] CodecOPSD per-window cache: %d/%d windows cached (ram=%d, disk=%d, encoded=%d).",
-                    total_hits, num_windows, opsd_ram_hits, opsd_disk_hits, opsd_encoded,
+                    "[H3-Context-Chain] CodecOPSD per-window cache: %d/%d needed windows cached (ram=%d, disk=%d, encoded=%d, resume_skipped=%d).",
+                    total_hits, len(needed_cond_indices), opsd_ram_hits, opsd_disk_hits, opsd_encoded, opsd_resume_skipped,
                 )
             except BaseException as e:
                 if _is_interrupt_exc(e):
@@ -4303,19 +4455,26 @@ class ComfyUIH3ContextChain:
                     raise
                 logging.warning("[H3-Context-Chain] CodecOPSD conditioning failed (%s); falling back to standard Ref2VA.", e)
                 use_opsd = False
-                combined_cond = None
+                if do_upscale:
+                    p2_plan = _compute_pass2_plan(False)
+                    needed_cond_indices, need_ref_blocks = _compute_needed_cond_indices(p2_plan)
+                combined_cond = [] if not needed_cond_indices else None
 
         # --- Path B: Standard Ref2VA (2-tier cache: shared Ref2VA + per-window CLIP conditioning) ---
         if combined_cond is None:
-            # Step B1: Check per-window CLIP cache first (lightweight, minimax_refs stripped)
+            # Step B1: Check per-window CLIP cache first (lightweight, minimax_refs stripped), skipping completed resume windows
             win_conds_resolved = [None] * num_windows
             win_ram_keys = [None] * num_windows
             win_disk_keys = [None] * num_windows
             win_ram_hits = 0
             win_disk_hits = 0
+            win_resume_skipped = 0
             missing_indices = []
 
             for i, full_prompt in enumerate(resolved_prompts):
+                if i not in needed_cond_indices:
+                    win_resume_skipped += 1
+                    continue
                 w_ram_key = (id(clip), std_ref_sig_ram, full_prompt)
                 w_disk_key = _make_stable_disk_key([std_ref_sig_disk, full_prompt]) if bool(enable_disk_cache) else None
                 win_ram_keys[i] = w_ram_key
@@ -4394,7 +4553,15 @@ class ComfyUIH3ContextChain:
             ref_items = []
             ref_blocks = []
             ref_cache_src = "none"
-            if has_any_ref:
+            if has_any_ref and not need_ref_blocks:
+                # Pass 2 resume with strip_refs_pass2=True: skip VAE ref_blocks encoding completely;
+                # only build lightweight pixel ref_items for Qwen3-VL if any needed window missed CLIP cache.
+                if missing_indices:
+                    ref_items = _move_structure_to_cpu(_build_qwen_ref_items_only())
+                    ref_cache_src = "qwen_only"
+                else:
+                    ref_cache_src = "skipped"
+            elif has_any_ref:
                 ref_ram_key = (id(vae_video), id(vae_audio), std_ref_sig_ram)
                 ref_disk_key = _make_stable_disk_key(std_ref_sig_disk) if bool(enable_disk_cache) else None
 
@@ -4564,20 +4731,23 @@ class ComfyUIH3ContextChain:
                     win_encoded += 1
 
             # Step B4: Assemble full combined_cond with shared ref_blocks (zero duplication in RAM)
+            first_valid_win = next((c for c in win_conds_resolved if c is not None), None)
             combined_cond = []
-            for i in range(num_windows):
-                cond_i = _clone_cond_list(win_conds_resolved[i])
-                if ref_blocks:
-                    cond_i = node_helpers.conditioning_set_values(cond_i, {"minimax_refs": ref_blocks})
-                combined_cond.extend(cond_i)
+            if first_valid_win is not None:
+                for i in range(num_windows):
+                    src_c = win_conds_resolved[i] if win_conds_resolved[i] is not None else first_valid_win
+                    cond_i = _clone_cond_list(src_c)
+                    if ref_blocks:
+                        cond_i = node_helpers.conditioning_set_values(cond_i, {"minimax_refs": ref_blocks})
+                    combined_cond.extend(cond_i)
 
             total_win_hits = win_ram_hits + win_disk_hits
             if not ran_conditioning_encode:
                 tag = "disk cache" if (win_disk_hits > 0 or ref_cache_src == "disk") and win_ram_hits == 0 else "cached"
                 _send_h3cc_progress(unique_id, f"Conditioning ({tag})", 0.20, -1, num_windows)
             logging.info(
-                "[H3-Context-Chain] Per-window conditioning cache: %d/%d windows cached (ram=%d, disk=%d, encoded=%d) | refs=%s.",
-                total_win_hits, num_windows, win_ram_hits, win_disk_hits, win_encoded, ref_cache_src,
+                "[H3-Context-Chain] Per-window conditioning cache: %d/%d needed windows cached (ram=%d, disk=%d, encoded=%d, resume_skipped=%d) | refs=%s.",
+                total_win_hits, len(needed_cond_indices), win_ram_hits, win_disk_hits, win_encoded, win_resume_skipped, ref_cache_src,
             )
 
         _phase_times["cond"] = time.perf_counter() - _t_run_start
@@ -4614,42 +4784,8 @@ class ComfyUIH3ContextChain:
 
         # 3. Pass 1 Sampling (20% -> 58%)
         _t_p1_start = time.perf_counter()
-        do_upscale = bool(enable_latent_upscale) and (latent_upscale_model is not None)
         _check_interrupted()
         sampler = comfy.samplers.sampler_object(sampler_name)
-
-        # Decide whether Pass 1 can be skipped or resumed from a saved checkpoint
-        skip_pass1 = False
-        p1_resume_idx = 0
-        p1_resume_v = None
-        p1_resume_a = None
-        if resume_ckpt is not None:
-            ck_stage = str(resume_ckpt.get("stage", ""))
-            ck_p1_wins = [tuple(x) for x in (resume_ckpt.get("p1_windows") or [])]
-            ck_p1_done = int(resume_ckpt.get("p1_completed", 0) or 0)
-            ck_p1_v = resume_ckpt.get("p1_out_v")
-            ck_p1_a = resume_ckpt.get("p1_out_a")
-
-            if resume_from == "pass2" and ck_stage in ("pass1_done", "pass2_ccw") and isinstance(ck_p1_v, torch.Tensor):
-                skip_pass1 = True
-            elif resume_from == "auto" and ck_stage in ("pass1_done", "pass2_ccw") and isinstance(ck_p1_v, torch.Tensor):
-                skip_pass1 = True
-            elif use_ccw and ck_p1_wins == list(windows) and isinstance(ck_p1_v, torch.Tensor):
-                if resume_from == "auto":
-                    if 0 < ck_p1_done < num_windows:
-                        p1_resume_idx = ck_p1_done
-                        p1_resume_v = ck_p1_v
-                        p1_resume_a = ck_p1_a
-                elif resume_from.startswith("p1_w"):
-                    try:
-                        req_w = int(resume_from[4:])
-                    except Exception:
-                        req_w = 1
-                    # 1-indexed window k means W1..W{k-1} are kept, resume from index k-1
-                    if 2 <= req_w <= min(num_windows, ck_p1_done + 1):
-                        p1_resume_idx = req_w - 1
-                        p1_resume_v = ck_p1_v
-                        p1_resume_a = ck_p1_a
 
         if skip_pass1:
             _send_h3cc_progress(unique_id, "Resumed (Pass 1 skipped)", 0.58, -1, num_windows)
@@ -4809,69 +4945,36 @@ class ComfyUIH3ContextChain:
             _check_interrupted()
             _maybe_soft_empty_cache(force=False)
             _send_h3cc_progress(unique_id, "Upscaling latent...", 0.60, -1, num_windows)
-            up_w = max(CANVAS_MULTIPLE, round((w_px * float(upscale_scale)) / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-            up_h = max(CANVAS_MULTIPLE, round((h_px * float(upscale_scale)) / CANVAS_MULTIPLE) * CANVAS_MULTIPLE)
-
-            # Resolve Pass 2 window schedule up front so we can check Pass 2 CCW resume eligibility
-            raw_p2_fuse = str(upscale_fuse_method or "same").strip()
-            p2_fuse = str(fuse_method) if raw_p2_fuse in ("", "same", "None") else raw_p2_fuse
-            p2_ctx_len = aligned_ctx_len
-            p2_ctx_ov = aligned_ctx_ov
-            p2_ctx_len_lat = ctx_len_lat
-            p2_ctx_ov_lat = ctx_ov_lat
-
-            eff_strip_p2 = bool(strip_refs_pass2) or use_opsd
-            p2_vram_cap = _calc_pass2_vram_cap_frames(up_w, up_h, strip_refs_pass2=eff_strip_p2)
-            if p2_vram_cap > 0 and aligned_frames > p2_vram_cap:
-                if p2_fuse == "none" and raw_p2_fuse in ("", "same", "None"):
-                    p2_fuse = "chained-ccw"
-                    p2_ctx_len = p2_vram_cap
-                    p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
+            if p2_plan is None:
+                p2_plan = _compute_pass2_plan(use_opsd)
+            up_w = p2_plan["up_w"]
+            up_h = p2_plan["up_h"]
+            p2_fuse = p2_plan["p2_fuse"]
+            p2_ctx_len = p2_plan["p2_ctx_len"]
+            p2_ctx_ov = p2_plan["p2_ctx_ov"]
+            p2_ctx_len_lat = p2_plan["p2_ctx_len_lat"]
+            p2_ctx_ov_lat = p2_plan["p2_ctx_ov_lat"]
+            p2_windows = p2_plan["p2_windows"]
+            p2_use_none = p2_plan["p2_use_none"]
+            p2_use_ccw = p2_plan["p2_use_ccw"]
+            p2_num_windows = p2_plan["p2_num_windows"]
+            p2_num_windows_logged = p2_num_windows
+            p2_resume_idx = p2_plan["p2_resume_idx"]
+            p2_resume_v = p2_plan["p2_resume_v"]
+            if p2_plan["guard_note"] is not None:
+                g_kind, g_cl, g_orig_ov, g_co = p2_plan["guard_note"]
+                if g_kind == "switch":
                     logging.info(
                         "[H3-Context-Chain] Pass 2 VRAM guard: switched 'same(none)' -> 'chained-ccw' "
                         "(len=%df, ov=%d->%df) for %dx%d (%df).",
-                        p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h, aligned_frames,
+                        g_cl, g_orig_ov, g_co, up_w, up_h, aligned_frames,
                     )
-                elif p2_fuse != "none" and p2_ctx_len > p2_vram_cap:
-                    p2_ctx_len = p2_vram_cap
-                    p2_ctx_ov = _calc_pass2_guard_overlap(p2_ctx_len, aligned_ctx_ov)
+                else:
                     logging.info(
                         "[H3-Context-Chain] Pass 2 VRAM guard: capped context_length %d -> %df "
                         "(ov %d -> %df) for %dx%d.",
-                        aligned_ctx_len, p2_ctx_len, aligned_ctx_ov, p2_ctx_ov, up_w, up_h,
+                        aligned_ctx_len, g_cl, g_orig_ov, g_co, up_w, up_h,
                     )
-                p2_info = compute_h3_static_windows(aligned_frames, p2_ctx_len, p2_ctx_ov)
-                p2_ctx_len = p2_info["aligned_ctx_len"]
-                p2_ctx_ov = p2_info["aligned_ctx_ov"]
-                p2_ctx_len_lat = p2_info["ctx_len_lat"]
-                p2_ctx_ov_lat = p2_info["ctx_ov_lat"]
-                p2_windows = p2_info["windows"]
-            else:
-                p2_windows = info["windows"]
-
-            p2_use_none = p2_fuse == "none"
-            p2_use_ccw = p2_fuse == "chained-ccw"
-            p2_num_windows = 1 if p2_use_none else len(p2_windows)
-            p2_num_windows_logged = p2_num_windows
-
-            # Check if we can resume Pass 2 CCW directly from saved upscaled buffer (skips LatentUpscaleModel too)
-            p2_resume_idx = 0
-            p2_resume_v = None
-            if (
-                skip_pass1
-                and resume_ckpt is not None
-                and resume_from == "auto"
-                and p2_use_ccw
-                and str(resume_ckpt.get("stage", "")) == "pass2_ccw"
-                and int(resume_ckpt.get("up_w", -1)) == int(up_w)
-                and int(resume_ckpt.get("up_h", -1)) == int(up_h)
-                and [tuple(x) for x in (resume_ckpt.get("p2_windows") or [])] == list(p2_windows)
-                and isinstance(resume_ckpt.get("p2_out_v"), torch.Tensor)
-            ):
-                ck_p2_done = int(resume_ckpt.get("p2_completed", 0) or 0)
-                if 0 < ck_p2_done < p2_num_windows:
-                    p2_resume_idx = ck_p2_done
-                    p2_resume_v = resume_ckpt["p2_out_v"]
 
             # Keep CPU copy of p1_v so Pass 2 checkpoints remain rewindable to Pass 2 start
             p1_v_cpu_for_ckpt = p1_v.detach().to("cpu")
