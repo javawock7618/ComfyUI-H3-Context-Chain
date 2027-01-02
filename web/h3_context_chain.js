@@ -215,30 +215,31 @@ function computeFitOptions(layout, durLinked, winLinked = false) {
     const n = layout.windows.length;
     const options = [];
 
-    // Fit Window (keep current duration, adjust Ctx Len / Overlap to 0 pullback)
     const K = Math.floor((layout.totalFrames - 5) / 17);
     const curL = Math.floor((layout.ctxLenFrames - 5) / 17);
     const curO = Math.floor((layout.ctxOvFrames - 5) / 17);
+    // Scale allowed window count dynamically (supports up to 150s without forcing giant VRAM windows)
+    const maxWinCount = Math.min(64, Math.max(n + 3, Math.ceil(n * 1.35)));
 
-    const findBestWinFit = (minO, minLFloor) => {
+    const findBestWinFit = (minO, maxOCap, minL, maxL) => {
         let best = null;
-        const minL = Math.max(minLFloor, curL - 2);
-        const maxL = Math.min(21, curL + 4);
-        for (let L = minL; L <= maxL; L++) {
+        const lo = Math.max(2, minL);
+        const hi = Math.min(11, maxL);
+        for (let L = lo; L <= hi; L++) {
             if (L >= K) continue;
-            for (let O = minO; O < L; O++) {
+            // Strictly < 50% overlap (blocks 107/56, 141/73, 175/90) and caps overlap to <= 56f (O <= 3)
+            const ovHi = Math.min(maxOCap, Math.floor((L - 1) / 2));
+            for (let O = minO; O <= ovHi; O++) {
                 const stride = L - O;
                 if (stride <= 0) continue;
                 if ((K - L) % stride !== 0) continue;
                 const winCount = 1 + (K - L) / stride;
-                if (winCount < 2 || winCount > 16) continue;
-                // Avoid over-fragmented overlaps (> 50% of window length)
-                if (O > L * 0.5) continue;
-                // Prefer wider overlap (>= 39f), avoid shrinking window length or inflating window count
-                const shrinkPen = L < curL ? (curL - L) * 3.0 : (L - curL) * 1.4;
-                const ovPen = Math.abs(O - curO) * 1.0 + (O < 2 ? 2.0 : 0.0);
-                const winPen = winCount > n ? (winCount - n) * 1.8 : (n - winCount) * 0.4;
-                const score = shrinkPen + ovPen + winPen;
+                if (winCount < 2 || winCount > maxWinCount) continue;
+                const lenPen = L < curL ? (curL - L) * 2.6 : (L - curL) * 2.0;
+                const vramPen = Math.max(0, L - 8) * 2.5;
+                const ovPen = Math.abs(O - curO) * 1.1 + (O < 2 ? 2.2 : 0.0);
+                const winPen = winCount > n ? (winCount - n) * 1.8 : (n - winCount) * 0.5;
+                const score = lenPen + vramPen + ovPen + winPen;
                 if (!best || score < best.score) {
                     best = {
                         score,
@@ -252,18 +253,56 @@ function computeFitOptions(layout, durLinked, winLinked = false) {
         return best;
     };
 
-    // Prefer overlap >= 39f (O >= 2, ~1.6s) and avoid shrinking context_length / increasing seam count
+    // 1. Fit Window (keep current duration exact; stay in safe 73f..158f / 22f..56f range, never 5f overlap or 192f+ OOM)
     const bestWin = !winLinked
-        ? (findBestWinFit(2, 5) || findBestWinFit(2, 3) || findBestWinFit(1, 3) || findBestWinFit(0, 2))
+        ? (
+            findBestWinFit(2, 3, Math.max(5, curL - 1), Math.min(9, curL + 1)) ||
+            findBestWinFit(1, 3, Math.max(4, curL - 2), Math.min(9, curL + 2)) ||
+            findBestWinFit(1, 3, 4, 9)
+        )
         : null;
     if (bestWin) {
         options.push({
             kind: "window",
             label: `Fit Win ${bestWin.ctxLenFrames}/${bestWin.ctxOvFrames} (${bestWin.winCount}W)`,
-            title: `Keep ${layout.totalSec.toFixed(1)}s and set Ctx Len=${bestWin.ctxLenFrames}f, Overlap=${bestWin.ctxOvFrames}f for exact ${bestWin.winCount} windows`,
+            title: `Keep ${layout.totalSec.toFixed(1)}s and set Ctx Len=${bestWin.ctxLenFrames}f, Overlap=${bestWin.ctxOvFrames}f for exact ${bestWin.winCount} windows (0 pullback)`,
             ctxLenFrames: bestWin.ctxLenFrames,
             ctxOvFrames: bestWin.ctxOvFrames,
         });
+    }
+
+    // 2. Fit Duration (keep current Ctx Len / Overlap exact; nudge duration to nearest 0-pullback H3 grid boundary)
+    if (!durLinked) {
+        const stride = curL - curO;
+        if (stride > 0) {
+            const kDown = curL + (n - 2) * stride;
+            const kUp = curL + (n - 1) * stride;
+            const cands = [];
+            if (kDown >= curL && kDown < K) {
+                const fDown = kDown * 17 + 5;
+                const dDown = framesToExactDurSec(fDown);
+                if (dDown >= 0.2 && dDown <= 150.0) {
+                    cands.push({ dist: K - kDown, durSec: dDown, winCount: n - 1, frames: fDown });
+                }
+            }
+            if (kUp > K) {
+                const fUp = kUp * 17 + 5;
+                const dUp = framesToExactDurSec(fUp);
+                if (dUp >= 0.2 && dUp <= 150.0) {
+                    cands.push({ dist: kUp - K, durSec: dUp, winCount: n, frames: fUp });
+                }
+            }
+            cands.sort((a, b) => a.dist - b.dist);
+            if (cands.length > 0) {
+                const bestDur = cands[0];
+                options.push({
+                    kind: "duration",
+                    label: `Fit Dur ${bestDur.durSec.toFixed(1)}s (${bestDur.winCount}W)`,
+                    title: `Keep Ctx Len=${layout.ctxLenFrames}f / Overlap=${layout.ctxOvFrames}f and adjust duration to ${bestDur.durSec.toFixed(1)}s (${bestDur.frames}f, exact ${bestDur.winCount} windows)`,
+                    durationSec: bestDur.durSec,
+                });
+            }
+        }
     }
 
     return options.length > 0 ? options : null;
@@ -4975,7 +5014,7 @@ function setupContextConditioningUI(node) {
             }
             : baseLayout;
 
-        const key = `${layout.totalFrames}|${layout.ctxLenFrames}|${layout.ctxOvFrames}|${layout.windows.length}|${durLinked ? 1 : 0}|${winLinked ? 1 : 0}|${isNoneFuse ? 1 : 0}|${p2SplitOnNone ? effP2FuseNow : ""}`;
+        const key = `${layout.totalFrames}|${layout.ctxLenFrames}|${layout.ctxOvFrames}|${layout.windows.length}|${baseLayout.windows.length}|${baseLayout.pullbackLat}|${durLinked ? 1 : 0}|${winLinked ? 1 : 0}|${isNoneFuse ? 1 : 0}|${p2SplitOnNone ? effP2FuseNow : ""}`;
         if (!force && key === lastLayoutKey) return;
         lastLayoutKey = key;
 
@@ -5216,6 +5255,16 @@ function setupContextConditioningUI(node) {
     inpH.addEventListener("change", applyH);
     inpLen.addEventListener("change", applyLen);
     inpOv.addEventListener("change", applyOv);
+    for (const [el, fn] of [[inpDur, applyDur], [inpW, applyW], [inpH, applyH], [inpLen, applyLen], [inpOv, applyOv]]) {
+        el.addEventListener("keydown", (e) => {
+            if (e.key === "Enter") {
+                e.preventDefault();
+                e.stopPropagation();
+                fn();
+                el.blur();
+            }
+        });
+    }
 
     selRefSize.addEventListener("change", () => commitWidget(wRefSize, selRefSize.value));
     selJoinMode.addEventListener("change", () => commitWidget(wJoinMode, selJoinMode.value));

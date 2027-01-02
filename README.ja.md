@@ -97,7 +97,7 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
   * ライセンス整合性（本パックは **GPL-3.0**）を保つため、CodecOPSD のソースコードは **1 行も同梱していません**。実行時・UI 起動時に `GET /h3_context_chain/codecopsd_status` で公式 [`Kiteretsu77/CodecOPSD`](https://github.com/Kiteretsu77/CodecOPSD) の導入有無を動的チェックし、未導入環境では UI 項目を自動でグレーアウトします。
   * 導入済みかつ ON のときは、Pass 1 のみ公式 CodecOPSD のコンディショナーと専用 LoRA パッチを動的呼び出しし、Pass 2 は未パッチの元モデル（`minimax_refs` 除外）で安全に実行します。
 
-### 6. v0.3.1 〜 v0.4.2 更新内容
+### 6. v0.3.1 〜 v0.4.3 更新内容
 * **v0.3.1 — `chained-ccw` モード時の CodecOPSD 自動オフ**：間引き済み参照トークンと固定オーバーラップアンカーの競合による参照再現性・プロンプト追従性の低下を防ぐため、`Fuse = chained-ccw` 選択時は CodecOPSD を UI・バックエンドの両方で自動無効化します。
 * **v0.3.2 — Pass 2 VRAM ガード（25 GB 以下 GPU）＆参照動画チャンク処理**：16 GB（`73f` / `90f`）・24 GB（`90f` / `107f`）GPU で高解像度（`>= 1.2 MP`）の Pass 2 を行う際に `context_length` を自動上限キャップし、`Up Fuse = same(none)` の場合は自動で `chained-ccw` 分割へ切り替えます。あわせて `ref_video` の 64 フレームチャンク・リサイズと音声デコード解放後の `gc.collect()` を導入しています。
 * **v0.3.3 — Pass 2 VRAM ガード時の Overlap 自動連動縮小**：28 秒 FHD・`175/73` 設定などで Pass 2 の `context_length` だけが `90f` に縮まり、`context_overlap = 73f` が取り残されて 36 ウィンドウに細分化されていた不具合を修正しました。`_calc_pass2_guard_overlap()` を追加し、H3 格子（`17k + 5`）上で `Overlap` を実効ウィンドウ長の約 1/3 以下（`73f -> 22f` / `90f -> 22f` / `107f -> 39f` / `124f -> 39f`）へ自動縮小します（28 秒 FHD が 24 GB GPU で **36 → 10 ウィンドウ**、16 GB GPU で **13 ウィンドウ** に収まります）。
@@ -125,6 +125,9 @@ MiniMax-H3 Ref2VA 向けのオールインワン ComfyUI カスタムノード�
 * **v0.4.2 — レジューム時の確定済みウィンドウ・コンディショニング自動スキップ**：
   * **レジューム判定の前倒しによる不要ウィンドウのエンコード省略**：Pass 1 / Pass 2 の再開位置（`skip_pass1` / `p1_resume_idx` / `p2_resume_idx`）をコンディショニング実行前に確定し、確定済みで不要なウィンドウの CLIP / CodecOPSD エンコードを完全スキップします（例：8 ウィンドウ中 5/8 から再開＋`Latent Upscale = OFF` 時は W1〜W4 をスキップ、Pass 2 の 6/8 から再開時は W1〜W5 をスキップ、`pass1_done`＋`Latent Upscale = OFF` 時はコンディショニングを 100% スキップして VAE デコードへ直行）。
   * **Pass 2 再開時の Ref2VA VAE エンコード＆Driven 音声エンコード省略**：`strip_refs_pass2 = True` で Pass 2 から再開する際は `vae_video` / `vae_audio` による Ref2VA エンコードを完全省略（残りウィンドウがキャッシュミスした場合のみ軽量な Qwen 用 `ref_items` のみ構築）し、Pass 1 スキップ時は不要な `ref_audio_1`（driven）再エンコードも省きます。残りウィンドウ間で同一プロンプトがある場合は従来どおりキャッシュ重複排除で 1 回のみエンコードします。
+* **v0.4.3 — コンテキストウィンドウ自動フィット（`Fit Win` / `Fit Dur`）再計算バグ修正**：
+  * **ウィンドウ数上限の動的化 ＆ 安全な `Ctx Len` / `Overlap` 範囲制限**：`computeFitOptions()` 内の固定上限 `winCount <= 16` により長尺（58 秒超）で Fit ボタンが消えたり、`192f/90f`（VRAM 超過）や `107f/5f`（極小オーバーラップ）といった異常な候補が出ていた不具合を修正しました。上限を現在のウィンドウ数に応じて動的拡張し、`Overlap` を `Ctx Len` の 50% 未満（`22f〜56f`）・`Ctx Len` を安全な `73f〜158f` 範囲に制限しつつ、基準 `124f` へのフォールバック探索を追加しています。
+  * **`Fit Dur` チップの追加・レイアウトキー修正・`Enter` 即時確定**：現在の `Ctx Len` / `Overlap` を保ったまま最寄りの 0 引き戻し秒数へ合わせる `Fit Dur` ボタンを `Fit Win` と併設し、引き戻しが発生する全ケースで確実に Fit ボタンが表示されるようにしました。あわせて Pass 2 分割時のキャッシュキーへ `baseLayout.pullbackLat` を追加し、数値欄での `Enter` キー即時確定にも対応しています。
 
 ---
 

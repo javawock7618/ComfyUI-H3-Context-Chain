@@ -1,7 +1,7 @@
 [project]
 name = "comfyui-h3-context-chain"
 description = "All-in-one MiniMax-H3 Ref2VA custom node pack for ComfyUI with Chained Context Windows (chained-ccw), independent Pass 2 Latent Upscale splitting (Up Fuse), Audio-Driven mode, unified inline TAEH3/Audio live & resume preview (Fast/12fps toggle), 2-column Side/Stack UI, and crash-safe 2-tier conditioning cache."
-version = "0.4.2"
+version = "0.4.3"
 readme = "README.md"
 license = { file = "LICENSE" }
 dependencies = []
